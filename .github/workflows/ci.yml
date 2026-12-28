@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  check-fmt-and-lint:
+    name: Rust Format & Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run Clippy (strict zero-unwrap)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+  test-native:
+    name: Native & Headless GPU Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Lavapipe Vulkan software rasterizer
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq mesa-vulkan-drivers
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run workspace unit, integration, and headless PNG GPU tests
+        run: cargo test --workspace --all-features
+
+  check-dual-wasm:
+    name: Dual-WASM (WebGPU + WebGL2) Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Check wasm32-unknown-unknown (default slim WebGPU)
+        run: cargo check --workspace --target wasm32-unknown-unknown
+      - name: Check holo3-wasm WebGL2 fallback variant
+        run: cargo check -p holo3-wasm --target wasm32-unknown-unknown --no-default-features --features webgl
+
+  check-typescript:
+    name: TypeScript SDK & Playground
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Typecheck & build @3holo/web
+        run: npm --prefix packages/3holo-web install && npm --prefix packages/3holo-web run typecheck && npm --prefix packages/3holo-web run build
+      - name: Typecheck & build web-playground
+        run: npm --prefix examples/web-playground install && npm --prefix examples/web-playground run typecheck && npm --prefix examples/web-playground run build

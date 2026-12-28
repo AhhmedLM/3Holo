@@ -1,0 +1,62 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/holo3-core",
+    "crates/holo3-world",
+    "crates/holo3-assets",
+    "crates/holo3-render",
+    "crates/holo3-gameplay",
+    "crates/holo3",
+    "crates/holo3-wasm",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/AhhmedLM/3Holo"
+authors = ["3Holo Contributors"]
+keywords = ["3d", "graphics", "game-engine", "webgpu", "wasm"]
+categories = ["game-engines", "graphics", "rendering::engine", "wasm"]
+
+[workspace.dependencies]
+holo3 = { path = "crates/holo3", version = "0.1.0" }
+holo3-core = { path = "crates/holo3-core", version = "0.1.0" }
+holo3-world = { path = "crates/holo3-world", version = "0.1.0" }
+holo3-assets = { path = "crates/holo3-assets", version = "0.1.0" }
+holo3-render = { path = "crates/holo3-render", version = "0.1.0" }
+holo3-gameplay = { path = "crates/holo3-gameplay", version = "0.1.0" }
+
+base64 = "0.22"
+bitflags = { version = "2.13", features = ["serde"] }
+bytemuck = { version = "1.25", features = ["derive"] }
+glam = { version = "0.34", features = ["serde", "bytemuck"] }
+gltf = { version = "1.4", default-features = false, features = ["utils", "names", "extras", "KHR_materials_emissive_strength", "KHR_materials_ior", "KHR_materials_transmission", "KHR_materials_unlit"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "hdr"] }
+pollster = "0.4"
+rapier3d = "0.22"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+wgpu = { version = "24.0", default-features = false, features = ["wgsl", "dx12", "metal"] }
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+all = { level = "warn", priority = -1 }
+
+[profile.release-wasm]
+inherits = "release"
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+panic = "abort"

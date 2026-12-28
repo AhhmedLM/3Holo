@@ -1,0 +1,21 @@
+# Rust / Cargo
+/target
+**/*.rs.bk
+
+# Node / TypeScript / Web / Generated WASM
+node_modules/
+dist/
+pkg/
+*.tsbuildinfo
+examples/web-playground/public/wasm/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+
+# Generated test renders / scratch
+/out/
+*.tmp

@@ -1,0 +1,33 @@
+[package]
+name = "holo3-gameplay"
+description = "Feature-gated gameplay subsystems for 3Holo: GPU skeletal skinning & animation blending, unified input/camera controllers, physics & character controller (with optional rapier3d), and 3D spatial audio."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["animation", "input", "physics", "audio"]
+animation = []
+input = []
+physics = []
+rapier = ["physics", "dep:rapier3d"]
+audio = []
+
+[dependencies]
+holo3-assets.workspace = true
+holo3-core.workspace = true
+holo3-world.workspace = true
+rapier3d = { workspace = true, optional = true }
+serde.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+web-sys = { version = "0.3", features = ["AudioContext", "AudioDestinationNode", "AudioListener", "AudioNode", "AudioParam", "GainNode", "OscillatorNode", "OscillatorType", "PannerNode", "PanningModelType", "DistanceModelType"] }
+
+[lints]
+workspace = true

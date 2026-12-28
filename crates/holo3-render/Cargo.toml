@@ -1,0 +1,32 @@
+[package]
+name = "holo3-render"
+description = "wgpu-based Render Graph (RDG) PBR renderer with WebGPU + WebGL2 capability tiers, PCF shadows, Skybox/IBL, automatic GPU instancing, Bloom/AgX/ACES/FXAA PostFX, GPU compute particles, and headless PNG output."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["webgpu"]
+# Slim WebGPU backend on wasm32 (avoids shipping naga GLSL/WebGL2 translator).
+webgpu = ["wgpu/webgpu"]
+# WebGL2 compatibility fallback backend on wasm32.
+webgl = ["wgpu/webgl"]
+
+[dependencies]
+bytemuck.workspace = true
+holo3-assets.workspace = true
+holo3-core.workspace = true
+holo3-world.workspace = true
+serde.workspace = true
+wgpu.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster.workspace = true
+
+[lints]
+workspace = true
