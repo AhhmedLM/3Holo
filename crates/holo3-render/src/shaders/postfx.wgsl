@@ -90,11 +90,12 @@ fn tonemap_agx(color_in: vec3<f32>) -> vec3<f32> {
     );
     var v = max(m_in * color_in, vec3<f32>(1e-6));
     v = clamp((log2(v) - (-12.47393)) / (4.026069 - (-12.47393)), vec3<f32>(0.0), vec3<f32>(1.0));
-    // Smooth sigmoid approximation
+    // Smooth sigmoid approximation (AgX outputs display-referred sRGB; decode back to linear for unified grading + sRGB encode)
     let x2 = v * v;
     let x4 = x2 * x2;
     v = 15.5 * x4 * x2 - 40.14 * x4 * v + 31.96 * x4 - 6.868 * x2 * v + 0.4298 * x2 + 0.1191 * v - 0.00232;
-    return clamp(m_out * v, vec3<f32>(0.0), vec3<f32>(1.0));
+    let srgb_out = clamp(m_out * v, vec3<f32>(0.0), vec3<f32>(1.0));
+    return pow(srgb_out, vec3<f32>(2.2));
 }
 
 fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {

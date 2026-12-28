@@ -5,6 +5,8 @@ members = [
     "crates/holo3-world",
     "crates/holo3-assets",
     "crates/holo3-render",
+    "crates/holo3-gameplay",
+    "crates/holo3",
 ]
 
 [workspace.package]
@@ -21,6 +23,8 @@ categories = ["game-engines", "graphics", "rendering::engine", "wasm"]
 holo3-core = { path = "crates/holo3-core", version = "0.1.0" }
 holo3-world = { path = "crates/holo3-world", version = "0.1.0" }
 holo3-assets = { path = "crates/holo3-assets", version = "0.1.0" }
+holo3-render = { path = "crates/holo3-render", version = "0.1.0" }
+holo3-gameplay = { path = "crates/holo3-gameplay", version = "0.1.0" }
 
 base64 = "0.22"
 bitflags = { version = "2.13", features = ["serde"] }
@@ -29,6 +33,7 @@ glam = { version = "0.34", features = ["serde", "bytemuck"] }
 gltf = { version = "1.4", default-features = false, features = ["utils", "names", "extras", "KHR_materials_emissive_strength", "KHR_materials_ior", "KHR_materials_transmission", "KHR_materials_unlit"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "hdr"] }
 pollster = "0.4"
+rapier3d = "0.22"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"

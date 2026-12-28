@@ -324,38 +324,38 @@ fn build_initial_particles(count: u32, origin: Vec3) -> Vec<ParticleGpu> {
     let mut out = Vec::with_capacity(count as usize);
     for i in 0..count {
         let s = i.wrapping_mul(747_796_405).wrapping_add(19);
-        let angle = hash_f32(s) * core::f32::consts::TAU;
-        let radius = hash_f32(s.wrapping_add(17)).sqrt() * 1.5;
+        let arm = (i % 3) as f32 * (core::f32::consts::TAU / 3.0);
         let age = hash_f32(s.wrapping_add(31));
-        let height = age * 4.5;
-        let spread = 0.5 + hash_f32(s.wrapping_add(53)) * 1.1;
+        let radius = 0.7 + hash_f32(s.wrapping_add(17)).powf(0.7) * 4.4 + age * 1.4;
+        let spiral_angle = arm + radius * 0.9 + (hash_f32(s) - 0.5) * 0.55;
+        let height = 0.2 + age * 5.2 + (hash_f32(s.wrapping_add(71)) - 0.5) * 0.6;
         let hue = hash_f32(s.wrapping_add(131));
         let color = if hue > 0.66 {
-            [3.0, 1.35, 0.25]
+            [0.48, 0.18, 0.03]
         } else if hue > 0.33 {
-            [2.4, 0.35, 2.8]
+            [0.36, 0.05, 0.44]
         } else {
-            [0.25, 1.8, 3.2]
+            [0.03, 0.24, 0.52]
         };
 
         out.push(ParticleGpu {
             pos_age: [
-                origin.x + angle.cos() * (radius + age * 1.1),
+                origin.x + spiral_angle.cos() * radius,
                 origin.y + height,
-                origin.z + angle.sin() * (radius + age * 1.1),
+                origin.z + spiral_angle.sin() * radius,
                 age,
             ],
             vel_size: [
-                angle.cos() * spread,
-                2.5 + hash_f32(s.wrapping_add(71)) * 3.5,
-                angle.sin() * spread,
-                0.04 + hash_f32(s.wrapping_add(97)) * 0.055,
+                -spiral_angle.sin() * (1.1 + radius * 0.3),
+                1.2 + hash_f32(s.wrapping_add(53)) * 2.0,
+                spiral_angle.cos() * (1.1 + radius * 0.3),
+                0.015 + hash_f32(s.wrapping_add(97)) * 0.025,
             ],
             color_life: [
                 color[0],
                 color[1],
                 color[2],
-                1.6 + hash_f32(s.wrapping_add(157)) * 2.2,
+                2.0 + hash_f32(s.wrapping_add(157)) * 2.4,
             ],
         });
     }

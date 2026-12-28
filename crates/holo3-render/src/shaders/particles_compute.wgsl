@@ -36,34 +36,36 @@ fn cs_update(@builtin(global_invocation_id) gid: vec3<u32>) {
     var age = p.pos_age.w + dt / life;
 
     if (age >= 1.0) {
-        // Respawn in energetic luminous vortex / fountain cone.
+        // Respawn in wide cosmic spiral vortex so 100,000 sparks remain crisp & vibrant.
         let seed = idx * 747796405u + u32(sim.gravity_time.w * 1000.0);
         let a = hash_u32(seed) * 6.2831853;
-        let r = sqrt(hash_u32(seed + 17u)) * 1.4;
-        let speed = 2.5 + hash_u32(seed + 31u) * 4.5;
-        let spread = 0.45 + hash_u32(seed + 53u) * 1.1;
+        let arm = f32(idx % 3u) * 2.0943951;
+        let r = 0.6 + pow(hash_u32(seed + 17u), 0.7) * 4.2;
+        let spiral_angle = arm + r * 0.85 + (hash_u32(seed + 23u) - 0.5) * 0.65;
+        let speed = 1.6 + hash_u32(seed + 31u) * 3.0;
+        let spread = 0.35 + hash_u32(seed + 53u) * 0.85;
 
         p.pos_age = vec4<f32>(
-            sim.emitter_dt.x + cos(a) * r,
-            sim.emitter_dt.y + hash_u32(seed + 71u) * 0.25,
-            sim.emitter_dt.z + sin(a) * r,
+            sim.emitter_dt.x + cos(spiral_angle) * r,
+            sim.emitter_dt.y + hash_u32(seed + 71u) * 0.35,
+            sim.emitter_dt.z + sin(spiral_angle) * r,
             fract(age)
         );
         p.vel_size = vec4<f32>(
-            cos(a) * spread,
+            -sin(spiral_angle) * (1.2 + r * 0.35) + cos(a) * spread * 0.3,
             speed,
-            sin(a) * spread,
-            0.035 + hash_u32(seed + 97u) * 0.055
+            cos(spiral_angle) * (1.2 + r * 0.35) + sin(a) * spread * 0.3,
+            0.016 + hash_u32(seed + 97u) * 0.026
         );
-        // Vibrant cyan -> gold -> magenta HDR sparks (triggers Bloom!)
+        // Balanced HDR spark colors (rich cyan / gold / magenta without white blowout)
         let hue_sel = hash_u32(seed + 131u);
-        var col = vec3<f32>(0.25, 1.8, 3.2);
+        var col = vec3<f32>(0.03, 0.24, 0.52);
         if (hue_sel > 0.66) {
-            col = vec3<f32>(3.0, 1.35, 0.25);
+            col = vec3<f32>(0.50, 0.20, 0.03);
         } else if (hue_sel > 0.33) {
-            col = vec3<f32>(2.4, 0.35, 2.8);
+            col = vec3<f32>(0.38, 0.05, 0.44);
         }
-        p.color_life = vec4<f32>(col, 1.6 + hash_u32(seed + 157u) * 2.2);
+        p.color_life = vec4<f32>(col, 2.0 + hash_u32(seed + 157u) * 2.4);
     } else {
         // Swirling curl + gravity integration
         let rel = p.pos_age.xyz - sim.emitter_dt.xyz;

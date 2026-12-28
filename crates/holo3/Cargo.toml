@@ -1,0 +1,31 @@
+[package]
+name = "holo3"
+description = "Unified ergonomic Rust public facade for the 3Holo 3D engine (WebAssembly + WebGPU/WebGL2, Native Desktop, and Headless rendering)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["webgpu", "animation", "input", "physics", "audio"]
+webgpu = ["holo3-render/webgpu"]
+webgl = ["holo3-render/webgl"]
+animation = ["holo3-gameplay/animation"]
+input = ["holo3-gameplay/input"]
+physics = ["holo3-gameplay/physics"]
+rapier = ["holo3-gameplay/rapier"]
+audio = ["holo3-gameplay/audio"]
+
+[dependencies]
+holo3-assets.workspace = true
+holo3-core.workspace = true
+holo3-gameplay = { workspace = true, default-features = false }
+holo3-render = { workspace = true, default-features = false }
+holo3-world.workspace = true
+
+[lints]
+workspace = true
