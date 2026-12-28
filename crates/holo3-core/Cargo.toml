@@ -1,0 +1,20 @@
+[package]
+name = "holo3-core"
+description = "Core math, SAH-BVH, generational arena handles, resource pools, fixed timestep loop, events, and physical units for the 3Holo engine."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+glam.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
