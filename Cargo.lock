@@ -629,6 +629,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "holo3-wasm"
+version = "0.1.0"
+dependencies = [
+ "holo3",
+ "js-sys",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
 name = "holo3-world"
 version = "0.1.0"
 dependencies = [

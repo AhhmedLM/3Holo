@@ -1,0 +1,26 @@
+{
+  "name": "@3holo/web",
+  "version": "0.1.0",
+  "description": "Ergonomic TypeScript SDK and optional 3Holo Studio live inspector for the 3Holo Rust/WASM 3D engine (WebGPU + WebGL2 fallback).",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./studio": {
+      "types": "./dist/studio.d.ts",
+      "import": "./dist/studio.js"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc"
+  },
+  "license": "MIT OR Apache-2.0",
+  "devDependencies": {
+    "typescript": "^5.7.0"
+  }
+}

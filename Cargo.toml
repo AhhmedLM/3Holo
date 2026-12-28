@@ -7,6 +7,7 @@ members = [
     "crates/holo3-render",
     "crates/holo3-gameplay",
     "crates/holo3",
+    "crates/holo3-wasm",
 ]
 
 [workspace.package]
@@ -20,6 +21,7 @@ keywords = ["3d", "graphics", "game-engine", "webgpu", "wasm"]
 categories = ["game-engines", "graphics", "rendering::engine", "wasm"]
 
 [workspace.dependencies]
+holo3 = { path = "crates/holo3", version = "0.1.0" }
 holo3-core = { path = "crates/holo3-core", version = "0.1.0" }
 holo3-world = { path = "crates/holo3-world", version = "0.1.0" }
 holo3-assets = { path = "crates/holo3-assets", version = "0.1.0" }
@@ -55,7 +57,6 @@ all = { level = "warn", priority = -1 }
 [profile.release-wasm]
 inherits = "release"
 opt-level = "z"
-lto = "fat"
+lto = "thin"
 codegen-units = 1
-strip = true
 panic = "abort"

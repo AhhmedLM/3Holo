@@ -2,11 +2,12 @@
 /target
 **/*.rs.bk
 
-# Node / TypeScript / Web
+# Node / TypeScript / Web / Generated WASM
 node_modules/
 dist/
 pkg/
 *.tsbuildinfo
+examples/web-playground/public/wasm/
 
 # OS / Editor
 .DS_Store
