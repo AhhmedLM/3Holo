@@ -127,6 +127,8 @@ pub struct GltfAsset {
     pub materials: Vec<Material>,
     /// Decoded embedded textures (paired with logical URI names).
     pub textures: Vec<(TextureAsset, DecodedImage)>,
+    /// Optional index into [`Self::textures`] for each material's base color texture.
+    pub material_base_color_textures: Vec<Option<usize>>,
     /// Scene node descriptors.
     pub nodes: Vec<GltfNode>,
     /// Root node indices for the default scene.
@@ -135,6 +137,25 @@ pub struct GltfAsset {
     pub skins: Vec<GltfSkin>,
     /// Keyframe animation clips.
     pub animations: Vec<GltfAnimationClip>,
+}
+
+/// Reusable pre-registered glTF template inside a [`World`].
+///
+/// Registering a GLB once via [`register_gltf_template`] and spawning copies with
+/// [`instantiate_gltf_template`] shares GPU [`MeshHandle`]s and [`MaterialHandle`]s across
+/// every static instance so `holo3-render` automatically merges them into instanced draw calls.
+#[derive(Debug, Clone)]
+pub struct GltfTemplate {
+    /// Decoded glTF asset metadata (node hierarchy, skins, animations, bind-pose meshes).
+    pub asset: GltfAsset,
+    /// Pre-registered [`MeshHandle`] per primitive index in [`GltfAsset::meshes`].
+    pub meshes: Vec<MeshHandle>,
+    /// Pre-registered [`MaterialHandle`] per material index in [`GltfAsset::materials`].
+    pub materials: Vec<MaterialHandle>,
+    /// Pre-registered [`holo3_world::TextureHandle`] per texture index in [`GltfAsset::textures`].
+    pub textures: Vec<holo3_world::TextureHandle>,
+    /// Lazily created fallback material if any primitive had `material_index == None`.
+    pub default_material: Option<MaterialHandle>,
 }
 
 /// Mapping returned after instantiating a [`GltfAsset`] inside a [`World`].
@@ -191,19 +212,25 @@ pub fn load_gltf_bytes(bytes: &[u8]) -> Result<GltfAsset> {
     }
 
     let mut textures = Vec::new();
+    let mut gltf_tex_to_out: Vec<Option<usize>> = Vec::with_capacity(gltf.textures().len());
     for tex in gltf.textures() {
         let img_idx = tex.source().index();
         if let Some(Some(img)) = decoded_images.get(img_idx) {
+            let out_idx = textures.len();
             let name = tex
                 .name()
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("gltf_tex_{}", tex.index()));
             textures.push((TextureAsset::srgb(name), img.clone()));
+            gltf_tex_to_out.push(Some(out_idx));
+        } else {
+            gltf_tex_to_out.push(None);
         }
     }
 
     // Parse materials.
     let mut materials = Vec::with_capacity(gltf.materials().len());
+    let mut material_base_color_textures = Vec::with_capacity(gltf.materials().len());
     for mat in gltf.materials() {
         let name = mat
             .name()
@@ -216,6 +243,13 @@ pub fn load_gltf_bytes(bytes: &[u8]) -> Result<GltfAsset> {
             pbr.metallic_factor(),
             pbr.roughness_factor(),
         );
+        let base_tex_idx = pbr.base_color_texture().and_then(|info| {
+            gltf_tex_to_out
+                .get(info.texture().index())
+                .copied()
+                .flatten()
+        });
+        material_base_color_textures.push(base_tex_idx);
         holo_mat.surface.emissive = mat.emissive_factor();
         if let Some(strength) = mat.emissive_strength() {
             holo_mat.surface.emissive_strength = strength;
@@ -464,6 +498,7 @@ pub fn load_gltf_bytes(bytes: &[u8]) -> Result<GltfAsset> {
         meshes,
         materials,
         textures,
+        material_base_color_textures,
         nodes,
         root_nodes,
         skins,
@@ -471,23 +506,77 @@ pub fn load_gltf_bytes(bytes: &[u8]) -> Result<GltfAsset> {
     })
 }
 
-/// Instantiates a loaded [`GltfAsset`] into a [`World`], preserving hierarchy, transforms,
-/// materials, and meshes.
-pub fn import_gltf_into_world(
-    world: &mut World,
-    root_name: impl Into<String>,
-    asset: &GltfAsset,
-) -> Result<ImportedGltf> {
-    let default_mat = world.add_material(Material::standard("GltfDefault"))?;
+/// Registers a decoded [`GltfAsset`]'s textures, materials, and meshes once inside `world`
+/// and returns a reusable [`GltfTemplate`] for fast, GPU-instanced spawning.
+///
+/// Any embedded texture descriptors are registered in [`World::textures`] and linked to
+/// each material's `base_color_map` automatically. Callers with a GPU renderer can iterate
+/// `template.textures.iter().zip(template.asset.textures.iter())` to upload pixel data once.
+pub fn register_gltf_template(world: &mut World, asset: GltfAsset) -> Result<GltfTemplate> {
+    let mut texture_handles = Vec::with_capacity(asset.textures.len());
+    for (tex_asset, _img) in &asset.textures {
+        texture_handles.push(world.add_texture(tex_asset.clone())?);
+    }
 
     let mut material_handles = Vec::with_capacity(asset.materials.len());
-    for mat in &asset.materials {
-        material_handles.push(world.add_material(mat.clone())?);
+    for (idx, mat) in asset.materials.iter().enumerate() {
+        let mut mat_cloned = mat.clone();
+        if let Some(Some(tex_idx)) = asset.material_base_color_textures.get(idx)
+            && let Some(&tex_h) = texture_handles.get(*tex_idx)
+        {
+            mat_cloned.surface.base_color_map = Some(tex_h);
+        }
+        material_handles.push(world.add_material(mat_cloned)?);
     }
+
+    let needs_default_mat = asset
+        .meshes
+        .iter()
+        .any(|loaded| loaded.material_index.is_none());
+    let default_material = if needs_default_mat {
+        Some(world.add_material(Material::standard("GltfDefault"))?)
+    } else {
+        None
+    };
 
     let mut mesh_handles = Vec::with_capacity(asset.meshes.len());
     for loaded in &asset.meshes {
         mesh_handles.push(world.add_mesh(loaded.mesh.clone())?);
+    }
+
+    Ok(GltfTemplate {
+        asset,
+        meshes: mesh_handles,
+        materials: material_handles,
+        textures: texture_handles,
+        default_material,
+    })
+}
+
+/// Spawns a new scene-graph instance from a pre-registered [`GltfTemplate`].
+///
+/// Static (non-skinned) meshes reuse the template's exact [`MeshHandle`] and [`MaterialHandle`]
+/// so `holo3-render` automatically merges all spawned instances into shared GPU instanced batches.
+/// Skinned meshes allocate an independent CPU [`MeshData`] copy per instance so skeletal animation
+/// deforms each character independently.
+pub fn instantiate_gltf_template(
+    world: &mut World,
+    root_name: impl Into<String>,
+    template: &GltfTemplate,
+) -> Result<ImportedGltf> {
+    let asset = &template.asset;
+    let mut default_mat = template.default_material;
+
+    // Share static mesh handles directly; clone skinned meshes so each character deforms cleanly.
+    let mut instance_meshes = Vec::with_capacity(asset.meshes.len());
+    for (idx, loaded) in asset.meshes.iter().enumerate() {
+        if loaded.skin_influences.is_some() {
+            instance_meshes.push(world.add_mesh(loaded.mesh.clone())?);
+        } else if let Some(&shared_h) = template.meshes.get(idx) {
+            instance_meshes.push(shared_h);
+        } else {
+            instance_meshes.push(world.add_mesh(loaded.mesh.clone())?);
+        }
     }
 
     let root = world.spawn_node(root_name)?;
@@ -498,13 +587,25 @@ pub fn import_gltf_into_world(
         world.set_transform(handle, gnode.transform)?;
 
         if let Some(&first_prim) = gnode.mesh_primitives.first()
-            && let (Some(&mesh_h), Some(loaded)) =
-                (mesh_handles.get(first_prim), asset.meshes.get(first_prim))
+            && let (Some(&mesh_h), Some(loaded)) = (
+                instance_meshes.get(first_prim),
+                asset.meshes.get(first_prim),
+            )
         {
-            let mat_h = loaded
+            let mat_h = match loaded
                 .material_index
-                .and_then(|idx| material_handles.get(idx).copied())
-                .unwrap_or(default_mat);
+                .and_then(|idx| template.materials.get(idx).copied())
+            {
+                Some(h) => h,
+                None => match default_mat {
+                    Some(h) => h,
+                    None => {
+                        let h = world.add_material(Material::standard("GltfDefault"))?;
+                        default_mat = Some(h);
+                        h
+                    }
+                },
+            };
             world.set_mesh_attachment(
                 handle,
                 Some(holo3_world::MeshAttachment::new(mesh_h, mat_h)),
@@ -513,13 +614,24 @@ pub fn import_gltf_into_world(
 
         // Additional multi-primitive meshes spawn as child nodes.
         for &extra_prim in gnode.mesh_primitives.iter().skip(1) {
-            if let (Some(&mesh_h), Some(loaded)) =
-                (mesh_handles.get(extra_prim), asset.meshes.get(extra_prim))
-            {
-                let mat_h = loaded
+            if let (Some(&mesh_h), Some(loaded)) = (
+                instance_meshes.get(extra_prim),
+                asset.meshes.get(extra_prim),
+            ) {
+                let mat_h = match loaded
                     .material_index
-                    .and_then(|idx| material_handles.get(idx).copied())
-                    .unwrap_or(default_mat);
+                    .and_then(|idx| template.materials.get(idx).copied())
+                {
+                    Some(h) => h,
+                    None => match default_mat {
+                        Some(h) => h,
+                        None => {
+                            let h = world.add_material(Material::standard("GltfDefault"))?;
+                            default_mat = Some(h);
+                            h
+                        }
+                    },
+                };
                 let sub = world.spawn_mesh(
                     format!("{}_prim{extra_prim}", gnode.name),
                     mesh_h,
@@ -551,14 +663,28 @@ pub fn import_gltf_into_world(
         }
     }
 
-    world.propagate_transforms();
-
     Ok(ImportedGltf {
         root,
         nodes: node_handles,
-        meshes: mesh_handles,
-        materials: material_handles,
+        meshes: instance_meshes,
+        materials: template.materials.clone(),
     })
+}
+
+/// Instantiates a loaded [`GltfAsset`] into a [`World`], preserving hierarchy, transforms,
+/// materials, and meshes.
+///
+/// For spawning multiple copies of the same `.glb` with Automatic GPU Instancing, prefer
+/// [`register_gltf_template`] followed by [`instantiate_gltf_template`].
+pub fn import_gltf_into_world(
+    world: &mut World,
+    root_name: impl Into<String>,
+    asset: &GltfAsset,
+) -> Result<ImportedGltf> {
+    let template = register_gltf_template(world, asset.clone())?;
+    let imported = instantiate_gltf_template(world, root_name, &template)?;
+    world.propagate_transforms();
+    Ok(imported)
 }
 
 /// Builds a valid, spec-compliant binary `.glb` containing a skinned 2-bone tower mesh,

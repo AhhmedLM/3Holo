@@ -122,6 +122,60 @@ export class SceneNode {
   }
 }
 
+/**
+ * High-throughput dynamic GPU instancing batch (Three.js `InstancedMesh`-like fast path)
+ * that streams flat typed arrays (`Float32Array`) directly into `holo3-render` with zero
+ * scene-graph or BVH overhead.
+ */
+export class InstancedBatch {
+  readonly handle: bigint;
+  readonly name: string;
+  private visible = true;
+  private readonly wasm: HoloWasmAppHandle;
+
+  constructor(wasm: HoloWasmAppHandle, handle: bigint, name: string) {
+    this.wasm = wasm;
+    this.handle = handle;
+    this.name = name;
+  }
+
+  /** Bulk-updates column-major 4x4 world matrices (`16` floats per instance). */
+  setMatrices(matrices: Float32Array): number {
+    return this.wasm.update_instanced_matrices(this.handle, matrices);
+  }
+
+  /** Bulk-updates packed TRS transforms (`10` floats per instance: `pos3, quat4, scale3`). */
+  setTransforms(trs: Float32Array): number {
+    return this.wasm.update_instanced_trs(this.handle, trs);
+  }
+
+  /** Bulk-updates compact `[px, py, pz, sx, sy, sz]` tuples (`6` floats per instance). */
+  setPositionsScales(posScales: Float32Array): number {
+    return this.wasm.update_instanced_positions_scales(this.handle, posScales);
+  }
+
+  /** Bulk-updates per-instance linear RGBA colors (`4` floats per instance). */
+  setColors(colors: Float32Array): number {
+    return this.wasm.update_instanced_colors(this.handle, colors);
+  }
+
+  /** Toggles batch visibility. */
+  setVisible(visible: boolean): this {
+    this.visible = visible;
+    this.wasm.set_instanced_batch_visible(this.handle, visible);
+    return this;
+  }
+
+  isVisible(): boolean {
+    return this.visible;
+  }
+
+  /** Removes this instanced batch from the world and frees its CPU/GPU instance data. */
+  destroy(): boolean {
+    return this.wasm.remove_instanced_batch(this.handle);
+  }
+}
+
 /** Three.js-style damped spherical orbit controller for `<canvas>` interaction. */
 export class OrbitControls {
   target: [number, number, number] = [0, 0.9, 0];
@@ -383,8 +437,104 @@ export class HoloEngine {
     this.wasm.disable_particles();
   }
 
+  /** Registers a `.glb` asset once in the WASM template cache and returns its `templateId`. */
+  registerGlbTemplate(bytes: Uint8Array): number {
+    return this.wasm.register_glb_template(bytes);
+  }
+
+  /** Spawns a GPU-instanced copy of a cached GLB template with explicit position/rotation/scale. */
+  instantiateGlb(
+    templateId: number,
+    name: string,
+    pos: Vec3 = [0, 0, 0],
+    rot: Quat = [0, 0, 0, 1],
+    scale: Vec3 = [1, 1, 1],
+  ): SceneNode {
+    const handle = this.wasm.instantiate_glb(
+      templateId,
+      name,
+      pos[0],
+      pos[1],
+      pos[2],
+      rot[0],
+      rot[1],
+      rot[2],
+      rot[3],
+      scale[0],
+      scale[1],
+      scale[2],
+    );
+    return new SceneNode(this, handle, name, pos, scale);
+  }
+
   loadGlb(name: string, bytes: Uint8Array = new Uint8Array(0), pos: Vec3 = [0, 0, 0]): bigint {
     return this.wasm.load_glb(name, bytes, pos[0], pos[1], pos[2]);
+  }
+
+  /** Deep-clones an existing node or GLB hierarchy, sharing GPU meshes for Automatic GPU Instancing. */
+  cloneNode(
+    source: SceneNode | bigint,
+    name: string,
+    pos: Vec3 = [0, 0, 0],
+    rot: Quat = [0, 0, 0, 1],
+    scale: Vec3 = [1, 1, 1],
+  ): SceneNode {
+    const srcHandle = typeof source === "bigint" ? source : source.handle;
+    const handle = this.wasm.clone_node(
+      srcHandle,
+      name,
+      pos[0],
+      pos[1],
+      pos[2],
+      rot[0],
+      rot[1],
+      rot[2],
+      rot[3],
+      scale[0],
+      scale[1],
+      scale[2],
+    );
+    return new SceneNode(this, handle, name, pos, scale);
+  }
+
+  /** Creates a fast bulk-updatable `InstancedBatch` bypassing per-node scene-graph & BVH overhead. */
+  createInstancedBatch(
+    kind: PrimitiveKindId,
+    name: string,
+    material: PBRMaterial,
+    count: number,
+    castShadows = true,
+  ): InstancedBatch {
+    const handle = this.wasm.create_instanced_batch(
+      kind,
+      name,
+      material.handle,
+      material.isInstance,
+      count,
+      castShadows,
+    );
+    return new InstancedBatch(this.wasm, handle, name);
+  }
+
+  /** Creates a custom-tessellation sphere `InstancedBatch` (`segments x rings`). */
+  createSphereInstancedBatch(
+    name: string,
+    segments: number,
+    rings: number,
+    material: PBRMaterial,
+    count: number,
+    castShadows = true,
+  ): InstancedBatch {
+    const handle = this.wasm.create_instanced_batch_sphere(
+      name,
+      segments,
+      rings,
+      material.handle,
+      material.isInstance,
+      count,
+      castShadows,
+    );
+    return new InstancedBatch(this.wasm, handle, name);
   }
 
   setCameraLookAt(eye: Vec3, target: Vec3, fovDegrees = 48): void {

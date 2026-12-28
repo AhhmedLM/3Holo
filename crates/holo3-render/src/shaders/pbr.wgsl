@@ -2,7 +2,9 @@
 // + Fog + UE5-style Debug Buffer Views (WebGPU & WebGL2 downlevel compatible).
 
 const PI: f32 = 3.14159265359;
-const MAX_LIGHTS: u32 = 16u;
+const MAX_LIGHTS: u32 = 255u;
+const LIGHT_TILE_X: u32 = 16u;
+const LIGHT_TILE_Y: u32 = 16u;
 
 struct CameraUniform {
     view_proj: mat4x4<f32>,
@@ -29,8 +31,13 @@ struct LightGpu {
 };
 
 struct LightsUniform {
-    count: vec4<u32>,              // x = active light count
-    lights: array<LightGpu, 16>,
+    count: vec4<u32>,              // x = active light count, y = tile_x, z = tile_y, w = bitmask word count
+    lights: array<LightGpu, 255>,
+};
+
+struct LightTileGridUniform {
+    screen_info: vec4<f32>,        // xy = 1/width, 1/height; zw = tile_x, tile_y
+    masks: array<vec4<u32>, 512>,  // 256 tiles * 2 vec4<u32> (256 light bits per tile)
 };
 
 @group(0) @binding(0)
@@ -43,6 +50,8 @@ var<uniform> light_data: LightsUniform;
 var shadow_map: texture_depth_2d;
 @group(0) @binding(4)
 var shadow_sampler: sampler_comparison;
+@group(0) @binding(5)
+var<uniform> tile_grid: LightTileGridUniform;
 
 @group(1) @binding(0)
 var albedo_tex: texture_2d<f32>;
@@ -83,12 +92,19 @@ struct FragIn {
 fn vs_main(v: VertexIn, inst: InstanceIn) -> FragIn {
     let model = mat4x4<f32>(inst.model_0, inst.model_1, inst.model_2, inst.model_3);
     let world_pos = (model * vec4<f32>(v.position, 1.0)).xyz;
-    let normal_mat = mat3x3<f32>(
-        inst.model_0.xyz,
-        inst.model_1.xyz,
-        inst.model_2.xyz
-    );
-    let world_normal = normalize(normal_mat * v.normal);
+    // Cofactor normal matrix preserves accurate shading under non-uniform and mirrored scales.
+    let m0 = inst.model_0.xyz;
+    let m1 = inst.model_1.xyz;
+    let m2 = inst.model_2.xyz;
+    let c0 = cross(m1, m2);
+    let c1 = cross(m2, m0);
+    let c2 = cross(m0, m1);
+    let det = dot(m0, c0);
+    let det_sign = select(1.0, -1.0, det < 0.0);
+    let normal_mat = mat3x3<f32>(c0, c1, c2);
+    let transformed_n = (normal_mat * v.normal) * det_sign;
+    let n_len_sq = dot(transformed_n, transformed_n);
+    let world_normal = select(vec3<f32>(0.0, 1.0, 0.0), transformed_n * inverseSqrt(n_len_sq), n_len_sq > 1e-12);
 
     var out: FragIn;
     out.clip_pos = cam.view_proj * vec4<f32>(world_pos, 1.0);
@@ -221,75 +237,121 @@ fn fs_main(in: FragIn) -> @location(0) vec4<f32> {
     }
 
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+    let inv_pi = 1.0 / PI;
     var lo = vec3<f32>(0.0);
 
     let active_lights = min(light_data.count.x, MAX_LIGHTS);
+    let word_count = min(light_data.count.w, 8u);
     var shadow_applied = false;
 
-    for (var i = 0u; i < active_lights; i = i + 1u) {
-        let lgt = light_data.lights[i];
-        let kind = i32(lgt.position_type.w + 0.5);
+    if (active_lights > 0u && word_count > 0u) {
+        let tx = min(
+            u32(max(in.clip_pos.x * tile_grid.screen_info.x, 0.0) * tile_grid.screen_info.z),
+            LIGHT_TILE_X - 1u
+        );
+        let ty = min(
+            u32(max(in.clip_pos.y * tile_grid.screen_info.y, 0.0) * tile_grid.screen_info.w),
+            LIGHT_TILE_Y - 1u
+        );
+        let tile_base = (ty * LIGHT_TILE_X + tx) * 2u;
+        let mask_lo = tile_grid.masks[tile_base];
+        let mask_hi = tile_grid.masks[tile_base + 1u];
 
-        var l_dir: vec3<f32>;
-        var attenuation = 1.0;
+        for (var w = 0u; w < word_count; w = w + 1u) {
+            var mask: u32 = 0u;
+            switch (w) {
+                case 0u: { mask = mask_lo.x; }
+                case 1u: { mask = mask_lo.y; }
+                case 2u: { mask = mask_lo.z; }
+                case 3u: { mask = mask_lo.w; }
+                case 4u: { mask = mask_hi.x; }
+                case 5u: { mask = mask_hi.y; }
+                case 6u: { mask = mask_hi.z; }
+                default: { mask = mask_hi.w; }
+            }
+            let word_base = w << 5u;
 
-        if (kind == 0) {
-            // Directional light (direction points away from light source)
-            l_dir = normalize(-lgt.direction_range.xyz);
-        } else {
-            let to_light = lgt.position_type.xyz - in.world_pos;
-            let dist = max(length(to_light), 1e-4);
-            l_dir = to_light / dist;
-            let range = max(lgt.direction_range.w, 0.01);
-            let ratio = dist / range;
-            let window = pow(clamp(1.0 - ratio * ratio * ratio * ratio, 0.0, 1.0), 2.0);
-            attenuation = window / max(dist * dist + 0.05, 0.05);
+            while (mask != 0u) {
+                let bit = countTrailingZeros(mask);
+                mask = mask & (mask - 1u);
+                let i = word_base | bit;
+                if (i >= active_lights) {
+                    break;
+                }
 
-            if (kind == 2) {
-                // Spot cone smooth falloff
-                let spot_dir = normalize(lgt.direction_range.xyz);
-                let cos_angle = dot(-l_dir, spot_dir);
-                let inner_c = lgt.spot_params.x;
-                let outer_c = lgt.spot_params.y;
-                let spot_factor = clamp((cos_angle - outer_c) / max(inner_c - outer_c, 1e-4), 0.0, 1.0);
-                attenuation = attenuation * spot_factor * spot_factor;
+                let lgt = light_data.lights[i];
+                let kind = i32(lgt.position_type.w + 0.5);
+
+                var l_dir: vec3<f32>;
+                var attenuation = 1.0;
+
+                if (kind == 0) {
+                    // Directional light (direction points away from light source)
+                    l_dir = normalize(-lgt.direction_range.xyz);
+                } else {
+                    let to_light = lgt.position_type.xyz - in.world_pos;
+                    let range = max(lgt.direction_range.w, 0.01);
+                    let range_sq = range * range;
+                    let dist_sq = dot(to_light, to_light);
+                    if (dist_sq >= range_sq) {
+                        continue;
+                    }
+                    let dist = max(sqrt(dist_sq), 1e-4);
+                    l_dir = to_light / dist;
+                    let ratio_sq = dist_sq / range_sq;
+                    let w_term = clamp(1.0 - ratio_sq * ratio_sq, 0.0, 1.0);
+                    attenuation = (w_term * w_term) / max(dist_sq + 0.05, 0.05);
+
+                    if (kind == 2) {
+                        // Spot cone smooth falloff
+                        let spot_dir = normalize(lgt.direction_range.xyz);
+                        let cos_angle = dot(-l_dir, spot_dir);
+                        let inner_c = lgt.spot_params.x;
+                        let outer_c = lgt.spot_params.y;
+                        let spot_factor = clamp((cos_angle - outer_c) / max(inner_c - outer_c, 1e-4), 0.0, 1.0);
+                        if (spot_factor <= 0.0) {
+                            continue;
+                        }
+                        attenuation = attenuation * spot_factor * spot_factor;
+                    }
+                }
+
+                let n_dot_l = max(dot(n, l_dir), 0.0);
+                if (n_dot_l <= 0.0) {
+                    continue;
+                }
+
+                var shadow_vis = 1.0;
+                if (kind == 0 && !shadow_applied && receive_shadows && lgt.spot_params.w > 0.5) {
+                    shadow_vis = compute_shadow_factor(in.shadow_pos, n_dot_l);
+                    shadow_applied = true;
+                }
+
+                let h = normalize(v + l_dir);
+                let n_dot_h = max(dot(n, h), 0.0);
+                let h_dot_v = max(dot(h, v), 0.0);
+
+                let ndf = distribution_ggx(n_dot_h, roughness);
+                let geom = geometry_smith(n_dot_v, n_dot_l, roughness);
+                let fresnel = fresnel_schlick(h_dot_v, f0);
+
+                let specular = (ndf * geom * fresnel) / max(4.0 * n_dot_v * n_dot_l, 1e-5);
+                let kd = (vec3<f32>(1.0) - fresnel) * (1.0 - metallic);
+                let diffuse = kd * albedo * inv_pi;
+
+                // Secondary Clearcoat lobe (UE5 ClearCoat shading model)
+                var coat_spec = vec3<f32>(0.0);
+                if (clearcoat > 0.001) {
+                    let d_c = distribution_ggx(n_dot_h, clearcoat_rough);
+                    let g_c = geometry_smith(n_dot_v, n_dot_l, clearcoat_rough);
+                    let f_c = fresnel_schlick(h_dot_v, vec3<f32>(0.04));
+                    coat_spec = clearcoat * (d_c * g_c * f_c) / max(4.0 * n_dot_v * n_dot_l, 1e-5);
+                }
+
+                let radiance = lgt.color_intensity.rgb * lgt.color_intensity.w * attenuation;
+                lo = lo + (diffuse + specular + coat_spec) * radiance * n_dot_l * shadow_vis;
             }
         }
-
-        let n_dot_l = max(dot(n, l_dir), 0.0);
-        if (n_dot_l <= 0.0) {
-            continue;
-        }
-
-        var shadow_vis = 1.0;
-        if (kind == 0 && !shadow_applied && receive_shadows && lgt.spot_params.w > 0.5) {
-            shadow_vis = compute_shadow_factor(in.shadow_pos, n_dot_l);
-            shadow_applied = true;
-        }
-
-        let h = normalize(v + l_dir);
-        let n_dot_h = max(dot(n, h), 0.0);
-        let h_dot_v = max(dot(h, v), 0.0);
-
-        let ndf = distribution_ggx(n_dot_h, roughness);
-        let geom = geometry_smith(n_dot_v, n_dot_l, roughness);
-        let fresnel = fresnel_schlick(h_dot_v, f0);
-
-        let specular = (ndf * geom * fresnel) / max(4.0 * n_dot_v * n_dot_l, 1e-5);
-        let kd = (vec3<f32>(1.0) - fresnel) * (1.0 - metallic);
-        let diffuse = kd * albedo / PI;
-
-        // Secondary Clearcoat lobe (UE5 ClearCoat shading model)
-        var coat_spec = vec3<f32>(0.0);
-        if (clearcoat > 0.001) {
-            let d_c = distribution_ggx(n_dot_h, clearcoat_rough);
-            let g_c = geometry_smith(n_dot_v, n_dot_l, clearcoat_rough);
-            let f_c = fresnel_schlick(h_dot_v, vec3<f32>(0.04));
-            coat_spec = clearcoat * (d_c * g_c * f_c) / max(4.0 * n_dot_v * n_dot_l, 1e-5);
-        }
-
-        let radiance = lgt.color_intensity.rgb * lgt.color_intensity.w * attenuation;
-        lo = lo + (diffuse + specular + coat_spec) * radiance * n_dot_l * shadow_vis;
     }
 
     // Hemispherical diffuse irradiance + glossy analytical environment reflection (IBL)
@@ -299,7 +361,7 @@ fn fs_main(in: FragIn) -> @location(0) vec4<f32> {
     let env_specular = sample_analytical_ibl(r_dir, roughness);
     let f_ibl = fresnel_schlick_roughness(n_dot_v, f0, roughness);
     let kd_ibl = (vec3<f32>(1.0) - f_ibl) * (1.0 - metallic);
-    let ibl_scale = max(env.horizon_color.w, 0.05);
+    let ibl_scale = max(env.horizon_color.w, 0.0);
     let ambient = (kd_ibl * albedo * env_diffuse + f_ibl * env_specular * mix(1.0, 0.35, roughness))
         * ibl_scale;
 

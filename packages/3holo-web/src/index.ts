@@ -1,5 +1,12 @@
 export { CommandBuffer } from "./command-buffer.js";
-export { eulerToQuat, HoloEngine, OrbitControls, PBRMaterial, SceneNode } from "./engine.js";
+export {
+  eulerToQuat,
+  HoloEngine,
+  InstancedBatch,
+  OrbitControls,
+  PBRMaterial,
+  SceneNode,
+} from "./engine.js";
 export {
   detectWebGpuSupport,
   loadHoloWasm,

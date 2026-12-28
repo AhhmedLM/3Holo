@@ -3,7 +3,9 @@
 use std::io::Cursor;
 
 use holo3_core::{HoloError, Result};
-use image::{ColorType, ImageEncoder, ImageReader, codecs::png::PngEncoder};
+use image::ImageReader;
+#[cfg(any(not(target_arch = "wasm32"), test))]
+use image::{ColorType, ImageEncoder, codecs::png::PngEncoder};
 
 /// Decoded RGBA8 CPU image ready for GPU texture upload.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,7 +19,7 @@ pub struct DecodedImage {
 }
 
 impl DecodedImage {
-    /// Decodes PNG, JPEG, or HDR bytes into an RGBA8 image.
+    /// Decodes PNG, JPEG, or (on native) HDR bytes into an RGBA8 image.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         let reader = ImageReader::new(Cursor::new(bytes))
             .with_guessed_format()
@@ -34,6 +36,7 @@ impl DecodedImage {
     }
 
     /// Encodes an RGBA8 buffer to PNG bytes (used by headless offscreen rendering).
+    #[cfg(any(not(target_arch = "wasm32"), test))]
     pub fn encode_png(width: u32, height: u32, rgba8: &[u8]) -> Result<Vec<u8>> {
         let expected = (width as usize)
             .saturating_mul(height as usize)

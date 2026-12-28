@@ -3,6 +3,7 @@
 
 pub mod camera;
 pub mod environment;
+pub mod instanced_batch;
 pub mod layers;
 pub mod light;
 pub mod material;
@@ -15,6 +16,7 @@ pub use environment::{
     AntiAliasing, AoSettings, BloomSettings, EnvironmentSettings, FogSettings, PostProcessSettings,
     SkyMode, SsrSettings, ToneMapping,
 };
+pub use instanced_batch::{DynamicInstancedBatch, InstancedBatchHandle};
 pub use layers::Layers;
 pub use light::{Light, LightKind, ShadowSettings};
 pub use material::{
@@ -294,5 +296,121 @@ mod tests {
             bad_doc.into_world(),
             Err(HoloError::UnsupportedFormatVersion { found: 999, .. })
         ));
+    }
+
+    #[test]
+    fn clone_subtree_shares_mesh_and_preserves_hierarchy() {
+        let mut world = World::new();
+        let mesh = world.add_mesh(unit_quad_mesh("Leaf")).unwrap();
+        let mat = world.add_material(Material::standard("LeafMat")).unwrap();
+
+        let root = world.spawn_node("TreeRoot").unwrap();
+        let trunk = world
+            .spawn_mesh(
+                "Trunk",
+                mesh,
+                MaterialRef::Master(mat),
+                Transform::from_xyz(0.0, 1.0, 0.0),
+            )
+            .unwrap();
+        world.set_parent(trunk, Some(root)).unwrap();
+
+        let clone = world.clone_subtree(root, "TreeClone").unwrap();
+        world
+            .set_transform(clone, Transform::from_xyz(5.0, 0.0, -3.0))
+            .unwrap();
+        world.propagate_transforms();
+
+        let clone_children = world.children(clone).unwrap();
+        assert_eq!(clone_children.len(), 1);
+        let cloned_trunk = clone_children[0];
+        let orig_att = world.mesh_attachment(trunk).unwrap().unwrap();
+        let clone_att = world.mesh_attachment(cloned_trunk).unwrap().unwrap();
+        // Exact same MeshHandle & MaterialRef guarantees Automatic GPU Instancing!
+        assert_eq!(orig_att.mesh, clone_att.mesh);
+        assert_eq!(orig_att.material, clone_att.material);
+
+        let pos = world.world_matrix(cloned_trunk).unwrap().w_axis.truncate();
+        assert!((pos - Vec3::new(5.0, 1.0, -3.0)).length() < 1e-5);
+    }
+
+    #[test]
+    fn dynamic_cull_frustum_avoids_bvh_rebuild_and_raycast_builds_lazily() {
+        let mut world = World::new();
+        let mesh = world.add_mesh(unit_quad_mesh("Box")).unwrap();
+        let mat = world.add_material(Material::standard("Mat")).unwrap();
+
+        let mut nodes = Vec::new();
+        for i in 0..600 {
+            let n = world
+                .spawn_mesh(
+                    format!("N_{i}"),
+                    mesh,
+                    MaterialRef::Master(mat),
+                    Transform::from_xyz((i % 24) as f32 - 11.5, 0.0, -4.0 - (i / 24) as f32),
+                )
+                .unwrap();
+            nodes.push(n);
+        }
+
+        let cam = Camera::perspective(FRAC_PI_2, 16.0 / 9.0, 0.1, 100.0);
+        world
+            .spawn_camera(
+                "Cam",
+                cam,
+                Transform::from_xyz(0.0, 2.0, 4.0).looking_at(Vec3::new(0.0, 0.0, -10.0), Vec3::Y),
+            )
+            .unwrap();
+
+        // Moving nodes every frame (even when propagate_transforms is called before cull_active_camera)
+        // must cull via fast linear SoA without rebuilding the SAH-BVH!
+        let mut visible = Vec::new();
+        for frame in 0..5_u32 {
+            world
+                .set_transform(
+                    nodes[0],
+                    Transform::from_xyz(-11.5, 0.5 + frame as f32 * 0.01, -4.0),
+                )
+                .unwrap();
+            world.propagate_transforms();
+            world.cull_active_camera(&mut visible).unwrap();
+            assert!(!visible.is_empty());
+            assert!(
+                world.is_bvh_dirty(),
+                "BVH must not rebuild during active dynamic frame {frame}"
+            );
+        }
+
+        // Raycast lazily builds the SAH-BVH and finds the hit cleanly.
+        let hit = world.raycast(
+            &Ray::new(Vec3::new(-11.5, 0.54, 0.0), Vec3::NEG_Z),
+            50.0,
+            Layers::DEFAULT,
+        );
+        assert!(hit.is_some());
+        assert!(!world.is_bvh_dirty());
+    }
+
+    #[test]
+    fn dynamic_instanced_batch_bulk_updates_work() {
+        let mut world = World::new();
+        let mesh = world.add_mesh(unit_quad_mesh("InstQuad")).unwrap();
+        let mat = world.add_material(Material::standard("InstMat")).unwrap();
+
+        let batch = DynamicInstancedBatch::new("Wave", mesh, MaterialRef::Master(mat), 4);
+        let bh = world.add_instanced_batch(batch).unwrap();
+
+        let b = world.instanced_batch_mut(bh).unwrap();
+        let updated = b.set_positions_scales_slice(&[
+            1.0, 2.0, 3.0, 2.0, 2.0, 2.0, -4.0, 0.0, 5.0, 1.0, 1.0, 1.0,
+        ]);
+        assert_eq!(updated, 2);
+        assert_eq!(b.count(), 2);
+        assert!((b.matrices()[0].w_axis.truncate() - Vec3::new(1.0, 2.0, 3.0)).length() < 1e-5);
+        assert!(b.bounds().is_valid());
+
+        let cols = b.set_colors_slice(&[1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(cols, 2);
+        assert_eq!(b.colors().unwrap()[1], [0.0, 1.0, 0.0, 1.0]);
     }
 }

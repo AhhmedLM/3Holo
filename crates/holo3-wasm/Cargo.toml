@@ -21,7 +21,7 @@ webgpu = ["holo3/webgpu"]
 webgl = ["holo3/webgl"]
 
 [dependencies]
-holo3 = { workspace = true, default-features = false, features = ["animation", "input", "physics", "audio"] }
+holo3 = { workspace = true, default-features = false, features = ["animation", "physics", "audio"] }
 serde.workspace = true
 serde_json.workspace = true
 

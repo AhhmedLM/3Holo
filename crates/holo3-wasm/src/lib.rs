@@ -3,13 +3,20 @@
 
 pub mod command_buffer;
 
+use std::collections::HashMap;
+
 use holo3::Engine;
-use holo3::assets::{GltfAsset, build_sample_skinned_glb, import_gltf_into_world, load_gltf_bytes};
-use holo3::core::{Handle, Result, Transform, Vec3};
+use holo3::assets::{
+    GltfAsset, GltfTemplate, build_sample_skinned_glb, instantiate_gltf_template, load_gltf_bytes,
+    register_gltf_template,
+};
+use holo3::core::{Handle, HoloError, Quat, Result, Transform, Vec3};
 use holo3::gameplay::animation::{AnimationMixer, Skeleton, apply_skinning_to_mesh};
 use holo3::gameplay::audio::{AudioListener, SpatialAudioEngine};
 use holo3::gameplay::physics::{CharacterController, PhysicsWorld};
-use holo3::world::{Layers, MaterialRef, MeshHandle};
+use holo3::world::{
+    DynamicInstancedBatch, InstancedBatchHandle, Layers, MaterialRef, MeshHandle, NodeHandle,
+};
 use serde::Serialize;
 
 /// Lightweight node summary serialized for the **3Holo Studio** Outliner panel.
@@ -34,6 +41,20 @@ struct ActiveSkinnedAsset {
     skeleton: Skeleton,
     mixer: AnimationMixer,
     mesh_handle: MeshHandle,
+    mesh_node: NodeHandle,
+}
+
+/// Fast 128-bit dual-seed FNV-1a content key for automatic GLB template deduplication.
+fn glb_content_key(bytes: &[u8]) -> (u64, u64, usize) {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for &b in bytes {
+        h1 ^= u64::from(b);
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = h2.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 ^= u64::from(b).wrapping_add(0x9e37_79b9);
+    }
+    (h1, h2, bytes.len())
 }
 
 /// Platform-independent runtime backing [`HoloWasmApp`] (testable natively without a browser!).
@@ -48,6 +69,10 @@ pub struct HoloAppRuntime {
     pub audio: SpatialAudioEngine,
     /// Active skinned glTF assets animated every frame.
     skinned: Vec<ActiveSkinnedAsset>,
+    /// Cached glTF/GLB templates indexed by `template_id` so repeated spawns GPU-instance automatically!
+    glb_templates: Vec<GltfTemplate>,
+    /// Content hash `(fnv1, fnv2, byte_len) -> template_id` for automatic `load_glb` deduplication.
+    glb_hash_index: HashMap<(u64, u64, usize), u32>,
     /// Shared primitive mesh handles so repeated spawns automatically GPU-instance!
     shared_box: Option<MeshHandle>,
     shared_sphere: Option<MeshHandle>,
@@ -65,6 +90,8 @@ impl HoloAppRuntime {
             character: CharacterController::default(),
             audio: SpatialAudioEngine::new(),
             skinned: Vec::new(),
+            glb_templates: Vec::new(),
+            glb_hash_index: HashMap::new(),
             shared_box: None,
             shared_sphere: None,
             shared_plane: None,
@@ -78,6 +105,66 @@ impl HoloAppRuntime {
         command_buffer::execute_command_batch(&mut self.engine, opcodes, floats)
     }
 
+    fn shared_primitive_mesh(&mut self, kind: u32) -> Result<MeshHandle> {
+        match kind {
+            0 => {
+                if let Some(h) = self.shared_box {
+                    Ok(h)
+                } else {
+                    let h = self
+                        .engine
+                        .add_mesh_data(holo3::assets::box_mesh(1.0, 1.0, 1.0))?;
+                    self.shared_box = Some(h);
+                    Ok(h)
+                }
+            }
+            1 => {
+                if let Some(h) = self.shared_sphere {
+                    Ok(h)
+                } else {
+                    let h = self
+                        .engine
+                        .add_mesh_data(holo3::assets::uv_sphere_mesh(0.5, 36, 24))?;
+                    self.shared_sphere = Some(h);
+                    Ok(h)
+                }
+            }
+            2 => {
+                if let Some(h) = self.shared_plane {
+                    Ok(h)
+                } else {
+                    let h = self
+                        .engine
+                        .add_mesh_data(holo3::assets::plane_mesh(1.0, 1.0, 4, 4))?;
+                    self.shared_plane = Some(h);
+                    Ok(h)
+                }
+            }
+            3 => {
+                if let Some(h) = self.shared_torus {
+                    Ok(h)
+                } else {
+                    let h = self
+                        .engine
+                        .add_mesh_data(holo3::assets::torus_mesh(0.65, 0.2, 24, 36))?;
+                    self.shared_torus = Some(h);
+                    Ok(h)
+                }
+            }
+            _ => {
+                if let Some(h) = self.shared_cylinder {
+                    Ok(h)
+                } else {
+                    let h = self
+                        .engine
+                        .add_mesh_data(holo3::assets::cylinder_mesh(0.5, 0.5, 1.0, 28))?;
+                    self.shared_cylinder = Some(h);
+                    Ok(h)
+                }
+            }
+        }
+    }
+
     /// Spawns a procedural primitive reusing a shared mesh handle so multiple objects
     /// collapse automatically into ONE instanced GPU draw call!
     pub fn spawn_primitive(
@@ -89,64 +176,7 @@ impl HoloAppRuntime {
         pos: Vec3,
         scale: Vec3,
     ) -> Result<u64> {
-        let mesh_h = match kind {
-            0 => {
-                if let Some(h) = self.shared_box {
-                    h
-                } else {
-                    let h = self
-                        .engine
-                        .add_mesh_data(holo3::assets::box_mesh(1.0, 1.0, 1.0))?;
-                    self.shared_box = Some(h);
-                    h
-                }
-            }
-            1 => {
-                if let Some(h) = self.shared_sphere {
-                    h
-                } else {
-                    let h = self
-                        .engine
-                        .add_mesh_data(holo3::assets::uv_sphere_mesh(0.5, 36, 24))?;
-                    self.shared_sphere = Some(h);
-                    h
-                }
-            }
-            2 => {
-                if let Some(h) = self.shared_plane {
-                    h
-                } else {
-                    let h = self
-                        .engine
-                        .add_mesh_data(holo3::assets::plane_mesh(1.0, 1.0, 4, 4))?;
-                    self.shared_plane = Some(h);
-                    h
-                }
-            }
-            3 => {
-                if let Some(h) = self.shared_torus {
-                    h
-                } else {
-                    let h = self
-                        .engine
-                        .add_mesh_data(holo3::assets::torus_mesh(0.65, 0.2, 24, 36))?;
-                    self.shared_torus = Some(h);
-                    h
-                }
-            }
-            _ => {
-                if let Some(h) = self.shared_cylinder {
-                    h
-                } else {
-                    let h = self
-                        .engine
-                        .add_mesh_data(holo3::assets::cylinder_mesh(0.5, 0.5, 1.0, 28))?;
-                    self.shared_cylinder = Some(h);
-                    h
-                }
-            }
-        };
-
+        let mesh_h = self.shared_primitive_mesh(kind)?;
         let mat_ref = if is_instance {
             MaterialRef::Instance(Handle::from_u64(mat_handle))
         } else {
@@ -156,27 +186,186 @@ impl HoloAppRuntime {
             name,
             mesh_h,
             mat_ref,
-            Transform::from_trs(pos, holo3::core::Quat::IDENTITY, scale),
+            Transform::from_trs(pos, Quat::IDENTITY, scale),
         )?;
         Ok(node.to_u64())
     }
 
-    /// Loads a GLB binary payload (or built-in sample character when `bytes` is empty) and starts its animation.
-    pub fn load_glb_and_animate(&mut self, name: &str, bytes: &[u8], pos: Vec3) -> Result<u64> {
-        let owned = if bytes.is_empty() {
-            build_sample_skinned_glb()
+    /// Creates a high-throughput [`DynamicInstancedBatch`] backed by a shared procedural primitive.
+    pub fn create_instanced_batch(
+        &mut self,
+        kind: u32,
+        name: &str,
+        mat_handle: u64,
+        is_instance: bool,
+        count: u32,
+        cast_shadows: bool,
+    ) -> Result<u64> {
+        let mesh_h = self.shared_primitive_mesh(kind)?;
+        let mat_ref = if is_instance {
+            MaterialRef::Instance(Handle::from_u64(mat_handle))
         } else {
-            bytes.to_vec()
+            MaterialRef::Master(Handle::from_u64(mat_handle))
         };
-        let asset = load_gltf_bytes(&owned)?;
-        let imported = import_gltf_into_world(&mut self.engine.world, name, &asset)?;
+        let mut batch = DynamicInstancedBatch::new(name, mesh_h, mat_ref, count as usize);
+        batch.cast_shadows = cast_shadows;
+        let handle = self.engine.world.add_instanced_batch(batch)?;
+        Ok(handle.to_u64())
+    }
+
+    /// Creates a [`DynamicInstancedBatch`] with a custom-tessellation UV sphere mesh.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_instanced_batch_sphere(
+        &mut self,
+        name: &str,
+        segments: u32,
+        rings: u32,
+        mat_handle: u64,
+        is_instance: bool,
+        count: u32,
+        cast_shadows: bool,
+    ) -> Result<u64> {
+        let mesh_h = self.engine.add_mesh_data(holo3::assets::uv_sphere_mesh(
+            0.5,
+            segments.max(4),
+            rings.max(3),
+        ))?;
+        let mat_ref = if is_instance {
+            MaterialRef::Instance(Handle::from_u64(mat_handle))
+        } else {
+            MaterialRef::Master(Handle::from_u64(mat_handle))
+        };
+        let mut batch = DynamicInstancedBatch::new(name, mesh_h, mat_ref, count as usize);
+        batch.cast_shadows = cast_shadows;
+        let handle = self.engine.world.add_instanced_batch(batch)?;
+        Ok(handle.to_u64())
+    }
+
+    /// Bulk-updates a [`DynamicInstancedBatch`]'s column-major 4x4 matrices (`16` floats/instance).
+    pub fn update_instanced_matrices(&mut self, batch_handle: u64, matrices: &[f32]) -> u32 {
+        let h: InstancedBatchHandle = Handle::from_u64(batch_handle);
         self.engine
             .world
-            .set_transform(imported.root, Transform::from_position(pos))?;
+            .instanced_batch_mut(h)
+            .map_or(0, |b| b.set_matrices_slice(matrices) as u32)
+    }
 
-        if let (Some(skin), Some(mesh_handle)) =
-            (asset.skins.first(), imported.meshes.first().copied())
+    /// Bulk-updates a [`DynamicInstancedBatch`]'s TRS transforms (`10` floats/instance).
+    pub fn update_instanced_trs(&mut self, batch_handle: u64, trs: &[f32]) -> u32 {
+        let h: InstancedBatchHandle = Handle::from_u64(batch_handle);
+        self.engine
+            .world
+            .instanced_batch_mut(h)
+            .map_or(0, |b| b.set_trs_slice(trs) as u32)
+    }
+
+    /// Bulk-updates a [`DynamicInstancedBatch`]'s `[px, py, pz, sx, sy, sz]` tuples (`6` floats/instance).
+    pub fn update_instanced_positions_scales(
+        &mut self,
+        batch_handle: u64,
+        pos_scales: &[f32],
+    ) -> u32 {
+        let h: InstancedBatchHandle = Handle::from_u64(batch_handle);
+        self.engine
+            .world
+            .instanced_batch_mut(h)
+            .map_or(0, |b| b.set_positions_scales_slice(pos_scales) as u32)
+    }
+
+    /// Bulk-updates a [`DynamicInstancedBatch`]'s per-instance linear RGBA colors (`4` floats/instance).
+    pub fn update_instanced_colors(&mut self, batch_handle: u64, colors: &[f32]) -> u32 {
+        let h: InstancedBatchHandle = Handle::from_u64(batch_handle);
+        self.engine
+            .world
+            .instanced_batch_mut(h)
+            .map_or(0, |b| b.set_colors_slice(colors) as u32)
+    }
+
+    /// Sets visibility on a [`DynamicInstancedBatch`].
+    pub fn set_instanced_batch_visible(&mut self, batch_handle: u64, visible: bool) -> bool {
+        let h: InstancedBatchHandle = Handle::from_u64(batch_handle);
+        if let Ok(b) = self.engine.world.instanced_batch_mut(h) {
+            b.visible = visible;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Removes a [`DynamicInstancedBatch`] from the world.
+    pub fn remove_instanced_batch(&mut self, batch_handle: u64) -> bool {
+        self.engine
+            .world
+            .remove_instanced_batch(Handle::from_u64(batch_handle))
+    }
+
+    /// Registers a binary `.glb` payload (or the built-in skinned sample when `bytes` is empty)
+    /// into the runtime template cache, uploading embedded textures once, and returns its `template_id`.
+    ///
+    /// Repeated calls with identical bytes return the existing cached `template_id` in O(1).
+    pub fn register_glb_template(&mut self, bytes: &[u8]) -> Result<u32> {
+        let key = glb_content_key(bytes);
+        if let Some(&existing_id) = self.glb_hash_index.get(&key) {
+            return Ok(existing_id);
+        }
+
+        let owned;
+        let payload = if bytes.is_empty() {
+            owned = build_sample_skinned_glb();
+            owned.as_slice()
+        } else {
+            bytes
+        };
+        let asset = load_gltf_bytes(payload)?;
+        let template = register_gltf_template(&mut self.engine.world, asset)?;
+
+        // Upload embedded GLB textures to the GPU renderer once per template.
+        for (&tex_h, (_tex_asset, decoded_img)) in
+            template.textures.iter().zip(template.asset.textures.iter())
         {
+            self.engine
+                .renderer
+                .upload_texture(tex_h, decoded_img, true);
+        }
+
+        let template_id = self.glb_templates.len() as u32;
+        self.glb_templates.push(template);
+        self.glb_hash_index.insert(key, template_id);
+        Ok(template_id)
+    }
+
+    /// Spawns a new instance from a cached GLB `template_id` with full Automatic GPU Instancing
+    /// for static meshes and independent animation playback for skinned meshes.
+    pub fn instantiate_glb(
+        &mut self,
+        template_id: u32,
+        name: &str,
+        transform: Transform,
+    ) -> Result<u64> {
+        let template = self
+            .glb_templates
+            .get(template_id as usize)
+            .ok_or_else(|| HoloError::NotFound {
+                kind: "GlbTemplate",
+                name: format!("template_{template_id}"),
+            })?
+            .clone();
+
+        let imported = instantiate_gltf_template(&mut self.engine.world, name, &template)?;
+        self.engine.world.set_transform(imported.root, transform)?;
+
+        if let (Some(skin), Some(mesh_handle)) = (
+            template.asset.skins.first(),
+            imported.meshes.first().copied(),
+        ) {
+            let mesh_node = template
+                .asset
+                .nodes
+                .iter()
+                .enumerate()
+                .find(|(_, n)| n.skin.is_some())
+                .and_then(|(idx, _)| imported.nodes.get(idx).copied())
+                .unwrap_or(imported.root);
             let skeleton = Skeleton {
                 name: skin.name.clone(),
                 joints: skin
@@ -186,15 +375,50 @@ impl HoloAppRuntime {
                     .collect(),
                 inverse_bind_matrices: skin.inverse_bind_matrices.clone(),
             };
-            let mixer = AnimationMixer::new(asset.animations.clone(), imported.nodes.clone());
+            let mixer =
+                AnimationMixer::new(template.asset.animations.clone(), imported.nodes.clone());
             self.skinned.push(ActiveSkinnedAsset {
-                asset,
+                asset: template.asset,
                 skeleton,
                 mixer,
                 mesh_handle,
+                mesh_node,
             });
         }
         Ok(imported.root.to_u64())
+    }
+
+    /// Loads a GLB binary payload (or built-in sample character when `bytes` is empty) and spawns
+    /// it at `pos`.
+    ///
+    /// Automatically deduplicates identical GLB payloads through the template cache so calling
+    /// `load_glb` repeatedly for foliage, trees, rocks, or props shares GPU meshes and materials
+    /// and collapses into Automatic GPU Instancing!
+    pub fn load_glb_and_animate(&mut self, name: &str, bytes: &[u8], pos: Vec3) -> Result<u64> {
+        let template_id = self.register_glb_template(bytes)?;
+        self.instantiate_glb(template_id, name, Transform::from_position(pos))
+    }
+
+    /// Deep-clones an existing scene node and its entire descendant subtree, sharing GPU meshes
+    /// and materials for Automatic GPU Instancing.
+    pub fn clone_node(
+        &mut self,
+        source_handle: u64,
+        name: &str,
+        transform: Transform,
+    ) -> Result<u64> {
+        let cloned = self
+            .engine
+            .world
+            .clone_subtree(Handle::from_u64(source_handle), name)?;
+        self.engine.world.set_transform(cloned, transform)?;
+        Ok(cloned.to_u64())
+    }
+
+    /// Number of unique cached GLB templates currently held in this runtime.
+    #[inline]
+    pub fn glb_template_count(&self) -> usize {
+        self.glb_templates.len()
     }
 
     /// Advances active skeletal animations and updates skinned mesh geometry before rendering.
@@ -205,7 +429,9 @@ impl HoloAppRuntime {
         if !self.skinned.is_empty() {
             self.engine.world.propagate_transforms();
             for entry in &self.skinned {
-                let palette = entry.skeleton.compute_joint_palette(&self.engine.world);
+                let palette = entry
+                    .skeleton
+                    .compute_joint_palette_for_mesh(&self.engine.world, entry.mesh_node);
                 if let (Some(base_loaded), Some(live_mesh)) = (
                     entry.asset.meshes.first(),
                     self.engine.world.meshes.get_mut(entry.mesh_handle),
@@ -535,7 +761,7 @@ mod wasm_api {
                 rayleigh_scale: 1.0,
                 mie_scale: 1.0,
             };
-            self.runtime.engine.world.environment.ambient_intensity = ambient.max(0.05);
+            self.runtime.engine.world.environment.ambient_intensity = ambient.max(0.0);
         }
 
         /// Enables GPU Compute (Tier 1) or fallback (Tier 0) particles.
@@ -552,7 +778,48 @@ mod wasm_api {
             self.runtime.engine.disable_particles();
         }
 
+        /// Registers a binary `.glb` asset once in the template cache and returns its `template_id`.
+        pub fn register_glb_template(
+            &mut self,
+            bytes: &[u8],
+        ) -> core::result::Result<u32, JsValue> {
+            self.runtime.register_glb_template(bytes).map_err(js_err)
+        }
+
+        /// Spawns a GPU-instanced copy of a cached GLB template with explicit TRS transform.
+        #[allow(clippy::too_many_arguments)]
+        pub fn instantiate_glb(
+            &mut self,
+            template_id: u32,
+            name: &str,
+            px: f32,
+            py: f32,
+            pz: f32,
+            qx: f32,
+            qy: f32,
+            qz: f32,
+            qw: f32,
+            sx: f32,
+            sy: f32,
+            sz: f32,
+        ) -> core::result::Result<u64, JsValue> {
+            self.runtime
+                .instantiate_glb(
+                    template_id,
+                    name,
+                    Transform::from_trs(
+                        Vec3::new(px, py, pz),
+                        Quat::from_xyzw(qx, qy, qz, qw),
+                        Vec3::new(sx, sy, sz),
+                    ),
+                )
+                .map_err(js_err)
+        }
+
         /// Loads a binary `.glb` (or the built-in animated skinned sample when `bytes` is empty).
+        ///
+        /// Repeated calls with identical `.glb` bytes automatically reuse the cached template
+        /// so all static copies share meshes/materials and collapse into GPU instanced batches.
         pub fn load_glb(
             &mut self,
             name: &str,
@@ -564,6 +831,115 @@ mod wasm_api {
             self.runtime
                 .load_glb_and_animate(name, bytes, Vec3::new(px, py, pz))
                 .map_err(js_err)
+        }
+
+        /// Deep-clones an existing scene node and its descendants, sharing GPU meshes for instancing.
+        #[allow(clippy::too_many_arguments)]
+        pub fn clone_node(
+            &mut self,
+            source_handle: u64,
+            name: &str,
+            px: f32,
+            py: f32,
+            pz: f32,
+            qx: f32,
+            qy: f32,
+            qz: f32,
+            qw: f32,
+            sx: f32,
+            sy: f32,
+            sz: f32,
+        ) -> core::result::Result<u64, JsValue> {
+            self.runtime
+                .clone_node(
+                    source_handle,
+                    name,
+                    Transform::from_trs(
+                        Vec3::new(px, py, pz),
+                        Quat::from_xyzw(qx, qy, qz, qw),
+                        Vec3::new(sx, sy, sz),
+                    ),
+                )
+                .map_err(js_err)
+        }
+
+        /// Creates a high-throughput `DynamicInstancedBatch` backed by a shared primitive
+        /// (`0=box, 1=sphere, 2=plane, 3=torus, 4=cylinder`), bypassing scene-graph and BVH overhead.
+        #[allow(clippy::too_many_arguments)]
+        pub fn create_instanced_batch(
+            &mut self,
+            kind: u32,
+            name: &str,
+            mat_handle: u64,
+            is_instance: bool,
+            count: u32,
+            cast_shadows: bool,
+        ) -> core::result::Result<u64, JsValue> {
+            self.runtime
+                .create_instanced_batch(kind, name, mat_handle, is_instance, count, cast_shadows)
+                .map_err(js_err)
+        }
+
+        /// Creates a `DynamicInstancedBatch` using a custom-tessellation UV sphere (`segments x rings`).
+        #[allow(clippy::too_many_arguments)]
+        pub fn create_instanced_batch_sphere(
+            &mut self,
+            name: &str,
+            segments: u32,
+            rings: u32,
+            mat_handle: u64,
+            is_instance: bool,
+            count: u32,
+            cast_shadows: bool,
+        ) -> core::result::Result<u64, JsValue> {
+            self.runtime
+                .create_instanced_batch_sphere(
+                    name,
+                    segments,
+                    rings,
+                    mat_handle,
+                    is_instance,
+                    count,
+                    cast_shadows,
+                )
+                .map_err(js_err)
+        }
+
+        /// Bulk-uploads flat column-major 4x4 world matrices (`16` floats/instance) to a `DynamicInstancedBatch`.
+        pub fn update_instanced_matrices(&mut self, batch_handle: u64, matrices: &[f32]) -> u32 {
+            self.runtime
+                .update_instanced_matrices(batch_handle, matrices)
+        }
+
+        /// Bulk-uploads packed TRS transforms (`10` floats/instance) to a `DynamicInstancedBatch`.
+        pub fn update_instanced_trs(&mut self, batch_handle: u64, trs: &[f32]) -> u32 {
+            self.runtime.update_instanced_trs(batch_handle, trs)
+        }
+
+        /// Bulk-uploads compact `[px, py, pz, sx, sy, sz]` tuples (`6` floats/instance) to a `DynamicInstancedBatch`.
+        pub fn update_instanced_positions_scales(
+            &mut self,
+            batch_handle: u64,
+            pos_scales: &[f32],
+        ) -> u32 {
+            self.runtime
+                .update_instanced_positions_scales(batch_handle, pos_scales)
+        }
+
+        /// Bulk-uploads per-instance linear RGBA colors (`4` floats/instance) to a `DynamicInstancedBatch`.
+        pub fn update_instanced_colors(&mut self, batch_handle: u64, colors: &[f32]) -> u32 {
+            self.runtime.update_instanced_colors(batch_handle, colors)
+        }
+
+        /// Toggles visibility of a `DynamicInstancedBatch`.
+        pub fn set_instanced_batch_visible(&mut self, batch_handle: u64, visible: bool) -> bool {
+            self.runtime
+                .set_instanced_batch_visible(batch_handle, visible)
+        }
+
+        /// Removes a `DynamicInstancedBatch` from the world.
+        pub fn remove_instanced_batch(&mut self, batch_handle: u64) -> bool {
+            self.runtime.remove_instanced_batch(batch_handle)
         }
 
         /// Executes a packed command buffer in ONE JS -> WASM boundary crossing.
@@ -759,5 +1135,122 @@ mod tests {
         let outliner = rt.outliner_json();
         assert!(outliner.contains("Crate"));
         assert!(outliner.contains("SkinnedTower"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn glb_template_cache_clone_node_and_dynamic_batch_collapse_draw_calls() {
+        // Minimal valid static GLB containing 1 triangle mesh and 1 PBR material.
+        let mut bin: Vec<u8> = Vec::new();
+        for f in [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.5, 1.0, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let idx_off = bin.len();
+        for i in [0_u16, 1, 2] {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let json_str = format!(
+            r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"name":"Leaf","mesh":0}}],"materials":[{{"name":"LeafGreen","pbrMetallicRoughness":{{"baseColorFactor":[0.2,0.7,0.2,1.0],"metallicFactor":0.0,"roughnessFactor":0.8}}}}],"meshes":[{{"name":"LeafMesh","primitives":[{{"attributes":{{"POSITION":0}},"indices":1,"material":0}}]}}],"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36,"target":34962}},{{"buffer":0,"byteOffset":{idx_off},"byteLength":6,"target":34963}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}},{{"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}}]}}"#,
+            bin.len()
+        );
+        let mut json_bytes = json_str.into_bytes();
+        while json_bytes.len() % 4 != 0 {
+            json_bytes.push(b' ');
+        }
+        let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut static_glb = Vec::with_capacity(total_len);
+        static_glb.extend_from_slice(&0x4654_6C67_u32.to_le_bytes());
+        static_glb.extend_from_slice(&2_u32.to_le_bytes());
+        static_glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+        static_glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        static_glb.extend_from_slice(&0x4E4F_534A_u32.to_le_bytes());
+        static_glb.extend_from_slice(&json_bytes);
+        static_glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        static_glb.extend_from_slice(&0x004E_4942_u32.to_le_bytes());
+        static_glb.extend_from_slice(&bin);
+
+        let mut engine = Engine::headless(160, 90).unwrap();
+        engine
+            .set_perspective_camera(Vec3::new(0.0, 2.0, 12.0), Vec3::ZERO, 60.0)
+            .unwrap();
+        let mut rt = HoloAppRuntime::new(engine);
+
+        // Call load_glb_and_animate 10 times with the same static GLB bytes:
+        // must hit the template cache and collapse into ONE GPU instanced batch!
+        let mut first_root = 0_u64;
+        for i in 0..10 {
+            let root = rt
+                .load_glb_and_animate(
+                    &format!("Foliage_{i}"),
+                    &static_glb,
+                    Vec3::new(i as f32 - 4.5, 0.0, 0.0),
+                )
+                .unwrap();
+            if i == 0 {
+                first_root = root;
+            }
+        }
+        assert_eq!(rt.glb_template_count(), 1);
+
+        // Also clone_node once -> shares the exact same MeshHandle (11 instances total, STILL 1 batch!)
+        let cloned = rt
+            .clone_node(
+                first_root,
+                "Foliage_Clone",
+                Transform::from_xyz(0.0, 1.5, 0.0),
+            )
+            .unwrap();
+
+        // Test CMD_SET_TRANSFORMS_BULK on the cloned node
+        let bulk_ops = [
+            CMD_SET_TRANSFORMS_BULK,
+            1,
+            cloned as u32,
+            (cloned >> 32) as u32,
+        ];
+        let bulk_floats = [0.0, 1.25, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        assert_eq!(rt.execute_commands(&bulk_ops, &bulk_floats), 1);
+
+        // Render and verify ALL 11 static GLB foliage copies merged into 1 single batch!
+        let _rgba = rt
+            .engine
+            .renderer
+            .render_to_rgba8(&mut rt.engine.world, 0.016)
+            .unwrap();
+        let stats = rt.engine.stats();
+        assert_eq!(stats.visible_instances, 11);
+        assert_eq!(stats.instanced_batches, 1);
+
+        // Now add a DynamicInstancedBatch of 100 boxes via runtime API -> adds only 1 more batch!
+        let mat = rt
+            .engine
+            .add_pbr_material("BoxMat", [0.8, 0.4, 0.2, 1.0], 0.2, 0.4)
+            .unwrap();
+        let batch_h = rt
+            .create_instanced_batch(0, "FastBoxes", mat.to_u64(), false, 100, false)
+            .unwrap();
+        let mut ps = Vec::with_capacity(100 * 6);
+        for i in 0..100 {
+            ps.extend_from_slice(&[
+                ((i % 10) as f32 - 4.5) * 0.5,
+                -1.0,
+                ((i / 10) as f32 - 5.0) * 0.5,
+                0.25,
+                0.25,
+                0.25,
+            ]);
+        }
+        assert_eq!(rt.update_instanced_positions_scales(batch_h, &ps), 100);
+        let _rgba2 = rt
+            .engine
+            .renderer
+            .render_to_rgba8(&mut rt.engine.world, 0.016)
+            .unwrap();
+        let stats2 = rt.engine.stats();
+        assert_eq!(stats2.visible_instances, 111);
+        assert_eq!(stats2.instanced_batches, 2);
     }
 }

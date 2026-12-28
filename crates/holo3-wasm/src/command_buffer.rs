@@ -52,6 +52,11 @@ pub const CMD_SET_SUN: u32 = 7;
 /// - `f32`: `[ev100]` (1 float)
 pub const CMD_SET_EXPOSURE: u32 = 8;
 
+/// Bulk-update `count` node local transforms with a single opcode header:
+/// - `u32`: `[CMD_SET_TRANSFORMS_BULK, count, lo_0, hi_0, ..., lo_{count-1}, hi_{count-1}]`
+/// - `f32`: `10 * count` floats `[px, py, pz, qx, qy, qz, qw, sx, sy, sz]` per node
+pub const CMD_SET_TRANSFORMS_BULK: u32 = 9;
+
 /// Executes a packed binary command batch against `engine`, returning the count of processed commands.
 pub fn execute_command_batch(engine: &mut Engine, opcodes: &[u32], floats: &[f32]) -> u32 {
     let mut ui = 0_usize;
@@ -213,6 +218,37 @@ pub fn execute_command_batch(engine: &mut Engine, opcodes: &[u32], floats: &[f32
                     cam.exposure = ExposureMode::Manual(Ev100(ev));
                 }
                 executed += 1;
+            }
+            CMD_SET_TRANSFORMS_BULK => {
+                let Some(&count_u32) = opcodes.get(ui) else {
+                    break;
+                };
+                ui += 1;
+                let count = count_u32 as usize;
+                let u_needed = count.saturating_mul(2);
+                let f_needed = count.saturating_mul(10);
+                let (Some(h_words), Some(f_vals)) = (
+                    opcodes.get(ui..ui.saturating_add(u_needed)),
+                    floats.get(fi..fi.saturating_add(f_needed)),
+                ) else {
+                    break;
+                };
+                ui += u_needed;
+                fi += f_needed;
+                for i in 0..count {
+                    let lo = h_words[i * 2];
+                    let hi = h_words[i * 2 + 1];
+                    let f = &f_vals[i * 10..i * 10 + 10];
+                    let handle: NodeHandle =
+                        Handle::from_u64(u64::from(lo) | (u64::from(hi) << 32));
+                    let transform = Transform::from_trs(
+                        Vec3::new(f[0], f[1], f[2]),
+                        Quat::from_xyzw(f[3], f[4], f[5], f[6]),
+                        Vec3::new(f[7], f[8], f[9]),
+                    );
+                    let _ = engine.world.set_transform(handle, transform);
+                }
+                executed += count_u32;
             }
             _ => break,
         }

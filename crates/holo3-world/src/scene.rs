@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::camera::Camera;
 use crate::environment::{EnvironmentSettings, PostProcessSettings};
+use crate::instanced_batch::{DynamicInstancedBatch, InstancedBatchHandle};
 use crate::layers::Layers;
 use crate::light::Light;
 use crate::material::{
@@ -107,8 +108,11 @@ pub struct World {
     // --- Dirty state & spatial acceleration ---
     any_dirty: bool,
     bfs_scratch: Vec<u32>,
+    bvh_query_scratch: Vec<u32>,
     world_bvh: Bvh,
     bvh_dirty: bool,
+    transforms_changed_since_cull: bool,
+    clean_frames_since_dirty: u8,
 
     // --- Owned CPU asset pools & global world state ---
     /// Mesh geometry pool.
@@ -119,6 +123,8 @@ pub struct World {
     pub material_instances: ResourcePool<MaterialInstance>,
     /// Texture asset descriptors pool.
     pub textures: ResourcePool<TextureAsset>,
+    /// High-throughput dynamic instanced batches bypassing per-node hierarchy and BVH updates.
+    pub instanced_batches: ResourcePool<DynamicInstancedBatch>,
     /// Currently active primary rendering camera node.
     pub active_camera: Option<NodeHandle>,
     /// Global sky, IBL, and fog configuration.
@@ -160,12 +166,16 @@ impl World {
             lights: Vec::new(),
             any_dirty: false,
             bfs_scratch: Vec::new(),
+            bvh_query_scratch: Vec::new(),
             world_bvh: Bvh::default(),
             bvh_dirty: true,
+            transforms_changed_since_cull: false,
+            clean_frames_since_dirty: 0,
             meshes: ResourcePool::new("Mesh"),
             materials: ResourcePool::new("Material"),
             material_instances: ResourcePool::new("MaterialInstance"),
             textures: ResourcePool::new("Texture"),
+            instanced_batches: ResourcePool::new("InstancedBatch"),
             active_camera: None,
             environment: EnvironmentSettings::default(),
             post_process: PostProcessSettings::default(),
@@ -198,6 +208,34 @@ impl World {
     /// Registers a logical texture descriptor and returns its handle.
     pub fn add_texture(&mut self, texture: TextureAsset) -> Result<TextureHandle> {
         self.textures.allocate(texture)
+    }
+
+    /// Registers a bulk-updatable [`DynamicInstancedBatch`] validated against live mesh & material handles.
+    pub fn add_instanced_batch(
+        &mut self,
+        batch: DynamicInstancedBatch,
+    ) -> Result<InstancedBatchHandle> {
+        let _ = self.meshes.try_get(batch.mesh)?;
+        let _ = self.resolve_material(batch.material)?;
+        self.instanced_batches.allocate(batch)
+    }
+
+    /// Returns a shared reference to a live [`DynamicInstancedBatch`].
+    pub fn instanced_batch(&self, handle: InstancedBatchHandle) -> Result<&DynamicInstancedBatch> {
+        self.instanced_batches.try_get(handle)
+    }
+
+    /// Returns a mutable reference to a live [`DynamicInstancedBatch`].
+    pub fn instanced_batch_mut(
+        &mut self,
+        handle: InstancedBatchHandle,
+    ) -> Result<&mut DynamicInstancedBatch> {
+        self.instanced_batches.try_get_mut(handle)
+    }
+
+    /// Removes a [`DynamicInstancedBatch`] from the world.
+    pub fn remove_instanced_batch(&mut self, handle: InstancedBatchHandle) -> bool {
+        self.instanced_batches.free(handle).is_some()
     }
 
     /// Resolves the effective [`PbrSurface`] and parent [`Material`] for any [`MaterialRef`].
@@ -732,6 +770,103 @@ impl World {
             })
     }
 
+    /// Deep-clones `source` and its entire descendant hierarchy into a new root node.
+    ///
+    /// Cloned mesh attachments share the exact same [`MeshHandle`] and [`MaterialRef`]
+    /// so repeated clones automatically collapse into GPU-instanced draw calls.
+    pub fn clone_subtree(
+        &mut self,
+        source: NodeHandle,
+        new_root_name: impl Into<String>,
+    ) -> Result<NodeHandle> {
+        let root_slot = self.try_slot(source)?;
+        let root_name = new_root_name.into();
+
+        // Snapshot source subtree indices in top-down order before mutating arena columns.
+        let mut pairs: Vec<(usize, Option<usize>)> = Vec::new();
+        pairs.push((root_slot, None));
+        let mut cursor = 0_usize;
+        while cursor < pairs.len() {
+            let src_slot = pairs[cursor].0;
+            let parent_out_idx = cursor;
+            cursor += 1;
+
+            // Collect children in sibling order so cloning preserves hierarchy order.
+            let mut child = self.first_child[src_slot];
+            let mut children_slots = Vec::new();
+            while child != NONE {
+                children_slots.push(child as usize);
+                child = self.next_sibling[child as usize];
+            }
+            for c_slot in children_slots.into_iter().rev() {
+                pairs.push((c_slot, Some(parent_out_idx)));
+            }
+        }
+
+        let mut cloned_handles: Vec<NodeHandle> = Vec::with_capacity(pairs.len());
+        for (idx, (src_slot, parent_out_idx)) in pairs.into_iter().enumerate() {
+            let name = if idx == 0 {
+                root_name.clone()
+            } else {
+                self.names[src_slot].clone()
+            };
+            let new_handle = self.spawn_node(name)?;
+            let dst_slot = new_handle.index() as usize;
+
+            self.local_transforms[dst_slot] = self.local_transforms[src_slot];
+            self.local_bounds[dst_slot] = self.local_bounds[src_slot];
+            self.local_visible[dst_slot] = self.local_visible[src_slot];
+            self.layers[dst_slot] = self.layers[src_slot];
+            let src_tags = self.tags[src_slot].clone();
+            self.tags[dst_slot] = src_tags;
+            self.mesh_attachments[dst_slot] = self.mesh_attachments[src_slot];
+            self.cameras[dst_slot] = self.cameras[src_slot];
+            self.lights[dst_slot] = self.lights[src_slot];
+
+            if let Some(p_idx) = parent_out_idx
+                && let Some(&parent_h) = cloned_handles.get(p_idx)
+            {
+                self.set_parent(new_handle, Some(parent_h))?;
+            }
+            cloned_handles.push(new_handle);
+        }
+
+        cloned_handles
+            .first()
+            .copied()
+            .ok_or(HoloError::InvalidHandle {
+                kind: "Node",
+                index: source.index(),
+                generation: source.generation(),
+            })
+    }
+
+    /// Bulk-updates local transforms for a slice of `(handle, transform)` pairs, returning updated count.
+    pub fn set_transforms_bulk(
+        &mut self,
+        handles: &[NodeHandle],
+        transforms: &[Transform],
+    ) -> usize {
+        let mut updated = 0_usize;
+        for (&handle, &transform) in handles.iter().zip(transforms.iter()) {
+            if let Some(slot) = self.validate_slot(handle) {
+                self.local_transforms[slot] = transform;
+                self.dirty[slot] = true;
+                updated += 1;
+            }
+        }
+        if updated > 0 {
+            self.any_dirty = true;
+        }
+        updated
+    }
+
+    /// Returns `true` when the spatial SAH-BVH has not yet been rebuilt after recent scene edits.
+    #[inline]
+    pub const fn is_bvh_dirty(&self) -> bool {
+        self.bvh_dirty
+    }
+
     // -------------------------------------------------------------------------
     // Hierarchy propagation, BVH acceleration, Frustum culling & Raycasting
     // -------------------------------------------------------------------------
@@ -745,13 +880,31 @@ impl World {
         }
 
         self.bfs_scratch.clear();
+        let mut updated = 0_usize;
+
+        // Fast linear pass over root nodes: leaf roots update directly in-place without BFS queue overhead.
         for (idx, &is_alive) in self.alive.iter().enumerate() {
-            if is_alive && self.parents[idx] == NONE {
+            if !is_alive || self.parents[idx] != NONE {
+                continue;
+            }
+            let has_children = self.first_child[idx] != NONE;
+            if has_children {
                 self.bfs_scratch.push(idx as u32);
+            } else if self.dirty[idx] {
+                let local_mat = self.local_transforms[idx].to_matrix();
+                self.world_matrices[idx] = local_mat;
+                self.world_visible[idx] = self.local_visible[idx];
+                let lb = self.local_bounds[idx];
+                self.world_bounds[idx] = if lb.is_valid() {
+                    lb.transform_matrix(local_mat)
+                } else {
+                    Aabb::EMPTY
+                };
+                self.dirty[idx] = false;
+                updated += 1;
             }
         }
 
-        let mut updated = 0_usize;
         let mut head = 0_usize;
         while head < self.bfs_scratch.len() {
             let slot = self.bfs_scratch[head] as usize;
@@ -794,6 +947,8 @@ impl World {
         self.any_dirty = false;
         if updated > 0 {
             self.bvh_dirty = true;
+            self.transforms_changed_since_cull = true;
+            self.clean_frames_since_dirty = 0;
         }
         updated
     }
@@ -822,28 +977,63 @@ impl World {
 
     /// Collects all visible renderable nodes intersecting `frustum` and matching `layer_mask`.
     ///
-    /// Uses hierarchical BVH culling automatically after ensuring transforms and BVH are fresh.
+    /// Uses the cached SAH-BVH for static scenes and falls back to an allocation-free linear SoA
+    /// frustum scan on dynamic frames so rapidly animated transforms never pay a per-frame BVH rebuild.
     pub fn cull_frustum(
         &mut self,
         frustum: &Frustum,
         layer_mask: Layers,
         out: &mut Vec<NodeHandle>,
     ) {
-        self.ensure_bvh();
+        if self.any_dirty {
+            self.propagate_transforms();
+        }
+
+        if self.transforms_changed_since_cull {
+            self.transforms_changed_since_cull = false;
+            self.clean_frames_since_dirty = 0;
+        } else {
+            self.clean_frames_since_dirty = self.clean_frames_since_dirty.saturating_add(1);
+        }
+
+        // Lazily build BVH for large static scenes once transforms settle for 3+ clean frames.
+        if self.bvh_dirty && self.live_count >= 512 && self.clean_frames_since_dirty >= 3 {
+            self.ensure_bvh();
+        }
+
         out.clear();
-        let mut raw_ids = Vec::new();
-        self.world_bvh.query_frustum(frustum, &mut raw_ids);
-        for slot_u32 in raw_ids {
-            let slot = slot_u32 as usize;
-            if self.alive.get(slot).copied().unwrap_or(false)
-                && self.world_visible[slot]
-                && self.mesh_attachments[slot].is_some()
-                && self.layers[slot].intersects(layer_mask)
-            {
-                out.push(NodeHandle::from_raw(RawHandle::new(
-                    slot_u32,
-                    self.generations[slot],
-                )));
+
+        if !self.bvh_dirty && !self.world_bvh.is_empty() {
+            let mut raw_ids = core::mem::take(&mut self.bvh_query_scratch);
+            raw_ids.clear();
+            self.world_bvh.query_frustum(frustum, &mut raw_ids);
+            for &slot_u32 in &raw_ids {
+                let slot = slot_u32 as usize;
+                if self.alive.get(slot).copied().unwrap_or(false)
+                    && self.world_visible[slot]
+                    && self.mesh_attachments[slot].is_some()
+                    && self.layers[slot].intersects(layer_mask)
+                {
+                    out.push(NodeHandle::from_raw(RawHandle::new(
+                        slot_u32,
+                        self.generations[slot],
+                    )));
+                }
+            }
+            self.bvh_query_scratch = raw_ids;
+        } else {
+            for (slot, &is_alive) in self.alive.iter().enumerate() {
+                if is_alive
+                    && self.world_visible[slot]
+                    && self.mesh_attachments[slot].is_some()
+                    && self.layers[slot].intersects(layer_mask)
+                    && frustum.intersects_aabb(&self.world_bounds[slot])
+                {
+                    out.push(NodeHandle::from_raw(RawHandle::new(
+                        slot as u32,
+                        self.generations[slot],
+                    )));
+                }
             }
         }
     }

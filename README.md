@@ -5,10 +5,10 @@
 ## Highlights
 
 - **Three.js-Simple DX, UE5-Grade Control:** Boot a physically lit PBR scene with shadows and procedural atmosphere in ~15 lines of Rust or TypeScript, while retaining physical lighting & camera units (**Lux**, **Lumens**, **Kelvin**, **EV100**), Render Dependency Graph (**RDG**), `MaterialInstance` zero-recompile overrides, Shader Composer, `.3holo` scene serialization, and the optional tree-shakeable **3Holo Studio** live inspector (`F1`).
-- **Zero GC Stutters & Data-Oriented Core:** SIMD math (`glam`), SoA scene graph propagation, SAH-BVH raycasting (`4.8 µs/ray` across 10k nodes), frustum culling, skeletal animation, and fixed-timestep physics execute in Rust/WASM.
-- **Automatic GPU Instancing:** Reusing a mesh with unique `MaterialInstance` overrides automatically merges **1,000+ objects into 1 instanced GPU draw call**.
+- **Zero GC Stutters & Data-Oriented Core:** SIMD math (`glam`), SoA scene graph propagation, SAH-BVH raycasting (`0.59 µs/ray` across 10k nodes), zero-BVH-rebuild dynamic frustum culling, `DynamicInstancedBatch`, skeletal animation, and fixed-timestep physics execute in Rust/WASM.
+- **Automatic GPU Instancing & 255-Light Tiled Forward+:** Content-hashed glTF/GLB template caching and `MaterialInstance` overrides automatically merge **1,000+ objects into 1 instanced GPU draw call**, with up to **255 simultaneous dynamic lights** via WebGPU + WebGL2 compatible `16×16` screen-space tiled lighting.
 - **Zero GPU Memory Leaks:** Generational `Handle<T>` + `ResourcePool<T>` lifecycle tracking automatically evicts freed meshes and textures — no manual `.dispose()` traps.
-- **Lean Dual-WASM Delivery:** `@3holo/web` dynamically detects `navigator.gpu` and streams only the slim **435 KB gzip** `webgpu` WASM binary (saving 55% vs the `webgl2` fallback bundle) with an **8.4 KB gzip** TypeScript SDK.
+- **Lean Dual-WASM Delivery:** `@3holo/web` dynamically detects `navigator.gpu` and streams only the slim **430 KB gzip** (`1.04 MB` raw) `webgpu` WASM binary (saving 56% vs the `webgl2` fallback bundle) with an **8.8 KB gzip** TypeScript SDK.
 
 ## Workspace Architecture (V2)
 

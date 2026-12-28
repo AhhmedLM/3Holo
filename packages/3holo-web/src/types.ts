@@ -160,7 +160,59 @@ export interface HoloWasmAppHandle {
   set_sky_atmosphere(sunElevationDeg: number, sunAzimuthDeg: number, ambient: number): void;
   enable_particles(count: number, x: number, y: number, z: number): void;
   disable_particles(): void;
+  register_glb_template(bytes: Uint8Array): number;
+  instantiate_glb(
+    templateId: number,
+    name: string,
+    px: number,
+    py: number,
+    pz: number,
+    qx: number,
+    qy: number,
+    qz: number,
+    qw: number,
+    sx: number,
+    sy: number,
+    sz: number,
+  ): bigint;
   load_glb(name: string, bytes: Uint8Array, px: number, py: number, pz: number): bigint;
+  clone_node(
+    sourceHandle: bigint,
+    name: string,
+    px: number,
+    py: number,
+    pz: number,
+    qx: number,
+    qy: number,
+    qz: number,
+    qw: number,
+    sx: number,
+    sy: number,
+    sz: number,
+  ): bigint;
+  create_instanced_batch(
+    kind: number,
+    name: string,
+    matHandle: bigint,
+    isInstance: boolean,
+    count: number,
+    castShadows: boolean,
+  ): bigint;
+  create_instanced_batch_sphere(
+    name: string,
+    segments: number,
+    rings: number,
+    matHandle: bigint,
+    isInstance: boolean,
+    count: number,
+    castShadows: boolean,
+  ): bigint;
+  update_instanced_matrices(batchHandle: bigint, matrices: Float32Array): number;
+  update_instanced_trs(batchHandle: bigint, trs: Float32Array): number;
+  update_instanced_positions_scales(batchHandle: bigint, posScales: Float32Array): number;
+  update_instanced_colors(batchHandle: bigint, colors: Float32Array): number;
+  set_instanced_batch_visible(batchHandle: bigint, visible: boolean): boolean;
+  remove_instanced_batch(batchHandle: bigint): boolean;
   execute_commands(opcodes: Uint32Array, floats: Float32Array): number;
   raycast_screen(ndcX: number, ndcY: number): bigint;
   add_physics_box(

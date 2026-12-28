@@ -28,6 +28,8 @@ build_variant() {
 
   wasm-bindgen \
     --target web \
+    --remove-name-section \
+    --remove-producers-section \
     --out-dir "$dest" \
     --out-name "holo3_wasm" \
     "$wasm_in"
@@ -38,6 +40,9 @@ build_variant() {
     if [[ "$wopt_ver" =~ ^[0-9]+$ ]] && (( wopt_ver >= 117 )); then
       echo "==> Optimizing $variant WASM with wasm-opt v${wopt_ver} -Oz..."
       wasm-opt -Oz \
+        --strip-debug \
+        --strip-producers \
+        --dce \
         --enable-bulk-memory \
         --enable-nontrapping-float-to-int \
         --enable-sign-ext \
@@ -46,15 +51,17 @@ build_variant() {
         --enable-multivalue \
         "$dest/holo3_wasm_bg.wasm" -o "$dest/holo3_wasm_bg.wasm"
     else
-      echo "==> Skipping legacy wasm-opt v${wopt_ver:-unknown} (< 117); using LLVM release-wasm opt-level=z output directly."
+      echo "==> Skipping legacy wasm-opt v${wopt_ver:-unknown} (< 117); using LLVM release-wasm opt-level=z + strip output directly."
     fi
   fi
 
   local raw_kb
   raw_kb=$(( $(wc -c < "$dest/holo3_wasm_bg.wasm") / 1024 ))
   local gz_kb
-  gz_kb=$(( $(gzip -c "$dest/holo3_wasm_bg.wasm" | wc -c) / 1024 ))
-  echo "✓ $variant bundle ready: ${raw_kb} KB raw / ${gz_kb} KB gzip"
+  gz_kb=$(( $(gzip -9 -c "$dest/holo3_wasm_bg.wasm" | wc -c) / 1024 ))
+  local js_kb
+  js_kb=$(( $(wc -c < "$dest/holo3_wasm.js") / 1024 ))
+  echo "✓ $variant bundle ready: ${raw_kb} KB raw / ${gz_kb} KB gzip (JS: ${js_kb} KB)"
 }
 
 build_variant "webgpu" "webgpu"

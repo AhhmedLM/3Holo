@@ -38,6 +38,32 @@ impl Skeleton {
         }
         palette
     }
+
+    /// Computes the mesh-local glTF 2.0 joint matrix palette:
+    /// `inverse(mesh_world) * world_joint[i] * ibm[i]`.
+    ///
+    /// Use this when the skinned mesh node (or its ancestor root) has a non-identity world
+    /// transform so the renderer's `model` matrix does not apply root translation/rotation twice.
+    pub fn compute_joint_palette_for_mesh(
+        &self,
+        world: &World,
+        mesh_node: NodeHandle,
+    ) -> Vec<Mat4> {
+        let inv_mesh = world
+            .world_matrix(mesh_node)
+            .map_or(Mat4::IDENTITY, |m| m.inverse());
+        let mut palette = Vec::with_capacity(self.joints.len());
+        for (idx, &joint_node) in self.joints.iter().enumerate() {
+            let joint_world = world.world_matrix(joint_node).unwrap_or(Mat4::IDENTITY);
+            let ibm = self
+                .inverse_bind_matrices
+                .get(idx)
+                .copied()
+                .unwrap_or(Mat4::IDENTITY);
+            palette.push(inv_mesh * joint_world * ibm);
+        }
+        palette
+    }
 }
 
 /// Applies a joint matrix palette to a bind-pose [`MeshData`] and bumps `out_mesh.revision`

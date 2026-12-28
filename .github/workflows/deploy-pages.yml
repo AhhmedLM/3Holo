@@ -1,0 +1,98 @@
+name: Build Dual-WASM & Deploy Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build-wasm-and-playground:
+    name: Build Dual-WASM (WebGPU + WebGL2) & Playground
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install wasm-bindgen-cli & Binaryen (wasm-opt)
+        run: |
+          mkdir -p "$HOME/.cargo/bin"
+          LOCK_VER=$(awk '/name = "wasm-bindgen"/{getline; gsub(/"/, "", $3); print $3; exit}' Cargo.lock)
+          echo "Installing wasm-bindgen-cli v${LOCK_VER}..."
+          (curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${LOCK_VER}/wasm-bindgen-${LOCK_VER}-x86_64-unknown-linux-musl.tar.gz" \
+            | tar -xz --strip-components=1 -C "$HOME/.cargo/bin" "wasm-bindgen-${LOCK_VER}-x86_64-unknown-linux-musl/wasm-bindgen") \
+            || cargo install --locked wasm-bindgen-cli --version "${LOCK_VER}"
+          BINARYEN_VER="version_123"
+          echo "Installing Binaryen ${BINARYEN_VER} (wasm-opt)..."
+          (curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_VER}/binaryen-${BINARYEN_VER}-x86_64-linux.tar.gz" \
+            | tar -xz --strip-components=2 -C "$HOME/.cargo/bin" "binaryen-${BINARYEN_VER}/bin/wasm-opt") || true
+          wasm-bindgen --version
+          wasm-opt --version || true
+
+      - name: Build optimized Dual-WASM bundles
+        run: ./scripts/build-wasm.sh examples/web-playground/public/wasm
+
+      - name: Print Dual-WASM size summary
+        run: |
+          {
+            echo "### Dual-WASM Bundle Sizes"
+            echo "| Variant | Raw (.wasm) | Gzip (.wasm.gz) | JS Bindings |"
+            echo "|---|---:|---:|---:|"
+            for variant in webgpu webgl2; do
+              WASM="examples/web-playground/public/wasm/${variant}/holo3_wasm_bg.wasm"
+              JS="examples/web-playground/public/wasm/${variant}/holo3_wasm.js"
+              RAW_KB=$(( $(wc -c < "$WASM") / 1024 ))
+              GZ_KB=$(( $(gzip -9 -c "$WASM" | wc -c) / 1024 ))
+              JS_KB=$(( $(wc -c < "$JS") / 1024 ))
+              echo "| \`${variant}\` | ${RAW_KB} KB | ${GZ_KB} KB | ${JS_KB} KB |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Dual-WASM bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: holo3-dual-wasm
+          path: examples/web-playground/public/wasm
+          retention-days: 30
+
+      - name: Build @3holo/web & web-playground
+        run: |
+          npm --prefix packages/3holo-web install
+          npm --prefix packages/3holo-web run build
+          npm --prefix examples/web-playground install
+          npm --prefix examples/web-playground run build -- --base=./
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: examples/web-playground/dist
+
+  deploy-pages:
+    name: Deploy to GitHub Pages
+    if: github.ref == 'refs/heads/main'
+    needs: build-wasm-and-playground
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

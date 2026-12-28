@@ -8,8 +8,9 @@ pub mod vfs;
 
 pub use gltf_loader::{
     GltfAnimationChannel, GltfAnimationClip, GltfAsset, GltfChannelOutputs, GltfInterpolation,
-    GltfNode, GltfSkin, ImportedGltf, LoadedMesh, MorphTargetData, SkinInfluence,
-    build_sample_skinned_glb, import_gltf_into_world, load_gltf_bytes,
+    GltfNode, GltfSkin, GltfTemplate, ImportedGltf, LoadedMesh, MorphTargetData, SkinInfluence,
+    build_sample_skinned_glb, import_gltf_into_world, instantiate_gltf_template, load_gltf_bytes,
+    register_gltf_template,
 };
 pub use primitives::{
     box_mesh, compute_smooth_normals, compute_tangents, cylinder_mesh, icosphere_mesh, plane_mesh,

@@ -15,6 +15,7 @@ const CMD_SET_POSTFX = 5;
 const CMD_SET_DEBUG_VIEW = 6;
 const CMD_SET_SUN = 7;
 const CMD_SET_EXPOSURE = 8;
+const CMD_SET_TRANSFORMS_BULK = 9;
 
 const MASK_U32 = 0xffff_ffffn;
 
@@ -116,6 +117,39 @@ export class CommandBuffer {
   setExposure(ev100: number): void {
     this.pushU32(CMD_SET_EXPOSURE);
     this.pushF32(ev100);
+  }
+
+  /**
+   * Packs `count` node transforms under one `CMD_SET_TRANSFORMS_BULK` header.
+   * `trsFloats` must hold `10 * handles.length` floats (`[px,py,pz, qx,qy,qz,qw, sx,sy,sz]`).
+   */
+  setTransformsBulk(handles: readonly bigint[], trsFloats: Float32Array): void {
+    const count = Math.min(handles.length, Math.floor(trsFloats.length / 10));
+    if (count === 0) return;
+
+    const uNeeded = this.u32Len + 2 + count * 2;
+    if (uNeeded > this.u32Buf.length) {
+      const next = new Uint32Array(Math.max(uNeeded, this.u32Buf.length * 2));
+      next.set(this.u32Buf);
+      this.u32Buf = next;
+    }
+    this.u32Buf[this.u32Len++] = CMD_SET_TRANSFORMS_BULK;
+    this.u32Buf[this.u32Len++] = count >>> 0;
+    for (let i = 0; i < count; i++) {
+      const h = handles[i];
+      this.u32Buf[this.u32Len++] = Number(h & MASK_U32) >>> 0;
+      this.u32Buf[this.u32Len++] = Number((h >> 32n) & MASK_U32) >>> 0;
+    }
+
+    const fCount = count * 10;
+    const fNeeded = this.f32Len + fCount;
+    if (fNeeded > this.f32Buf.length) {
+      const next = new Float32Array(Math.max(fNeeded, this.f32Buf.length * 2));
+      next.set(this.f32Buf);
+      this.f32Buf = next;
+    }
+    this.f32Buf.set(trsFloats.subarray(0, fCount), this.f32Len);
+    this.f32Len += fCount;
   }
 
   /** Flushes all queued commands into Rust/WASM in a single boundary call and resets cursors. */

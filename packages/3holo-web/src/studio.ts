@@ -239,7 +239,7 @@ export function attachStudio(engine: HoloEngine, options: StudioOptions = {}): S
         `</div>` +
         `<div style="color:#94a3b8;font-size:11px;margin-top:2px">${stats.tier}</div>` +
         `<div style="margin-top:4px">Draw Calls: <b>${stats.draw_calls}</b> · Batches: <b>${stats.instanced_batches}</b> · Instances: <b>${stats.visible_instances}</b></div>` +
-        `<div>Tris: <b>${stats.triangles.toLocaleString()}</b> · Particles: <b>${stats.particle_count.toLocaleString()}</b></div>` +
+        `<div>Tris: <b>${stats.triangles.toLocaleString()}</b> · Lights: <b>${stats.active_lights}</b> · Particles: <b>${stats.particle_count.toLocaleString()}</b></div>` +
         `<div style="color:#64748b;font-size:10px;margin-top:4px;word-break:break-word">${passNames}</div>`;
 
       const nodes = engine.getOutliner();

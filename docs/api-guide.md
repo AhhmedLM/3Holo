@@ -59,11 +59,24 @@ engine.startLoop((_dt, elapsed) => {
 - **Color Temperature** uses **Kelvin** (`Kelvin::TUNGSTEN = 2700`, `Kelvin::DAYLIGHT_D65 = 6500`).
 - **Camera Exposure** uses **EV100** (`Ev100::SUNNY_DAYLIGHT = 15.0`, `Ev100::STUDIO = 10.0`). Lighting is pre-exposed before entering the HDR buffer to prevent FP16 overflow.
 
-### Automatic GPU Instancing with `MaterialInstance`
-Share one `MeshHandle` and one master `MaterialHandle`, then create as many `MaterialInstance` overrides (unique albedo, metallic, roughness, clearcoat) as needed. `holo3-render` packs per-instance transforms and PBR overrides into a single GPU instance buffer and collapses hundreds or thousands of objects into **1 draw call** with zero shader recompilation.
+### Automatic GPU Instancing, GLB Template Caching & `DynamicInstancedBatch`
+- **Shared Primitives & `MaterialInstance`**: Share one `MeshHandle` and one master `MaterialHandle`, then create as many `MaterialInstance` overrides (unique albedo, metallic, roughness, clearcoat) as needed. `holo3-render` collapses hundreds or thousands of objects into **1 draw call** with zero shader recompilation.
+- **GLB Template Cache (`registerGlbTemplate` / `instantiateGlb` / `cloneNode`)**: Repeated `loadGlb` calls with identical `.glb` bytes automatically hit the content-hashed template cache, uploading embedded textures once and sharing static `MeshHandle`s + `MaterialHandle`s so imported foliage, trees, and props GPU-instance automatically. You can also register once and instantiate explicitly:
+```ts
+const treeTpl = engine.registerGlbTemplate(treeGlbBytes);
+const treeA = engine.instantiateGlb(treeTpl, "Tree_0", [0, 0, 0]);
+const treeB = engine.cloneNode(treeA, "Tree_1", [4, 0, -2]);
+```
+- **High-Throughput `DynamicInstancedBatch`**: For thousands of rapidly animated visual instances (waves, foliage, grids, crowds) that do not need per-node scene-graph hierarchies or BVH entries, stream a flat `Float32Array` directly into GPU instancing in one call:
+```ts
+const batch = engine.createInstancedBatch(PrimitiveKind.Box, "Wave", mat, 15_000, false);
+batch.setPositionsScales(posScaleF32); // 6 floats/instance, or batch.setMatrices(mat4F32)
+batch.setColors(rgbaF32);              // optional 4 floats/instance
+```
+- **Tiled Forward+ Lighting (Up to 255 Simultaneous Lights)**: Point, spot, area, and directional lights are frustum-culled and binned into a `16 x 16` screen-space 256-bit tile grid compatible with both WebGPU and WebGL2, eliminating the 16-light cap while keeping per-pixel lighting cost localized.
 
 ### Batched Command Buffer (`@3holo/web`)
-Every call to `node.setPosition(...)`, `node.setRotationEuler(...)`, `engine.setPostProcess(...)`, or `engine.setCameraLookAt(...)` appends to reusable typed arrays (`Uint32Array` + `Float32Array`). At the start of each frame, `engine.renderFrame(dt)` flushes the entire batch across the JS↔WASM boundary in **one single call**.
+Every call to `node.setPosition(...)`, `node.setRotationEuler(...)`, `engine.setPostProcess(...)`, or `engine.setCameraLookAt(...)` appends to reusable typed arrays (`Uint32Array` + `Float32Array`). For large node sets, `engine.commands.setTransformsBulk(handles, trsF32)` packs N transforms under a single opcode header. At the start of each frame, `engine.renderFrame(dt)` flushes the entire batch across the JS↔WASM boundary in **one single call**.
 
 ### `.3holo` Scene Serialization
 Save or reload an entire world (hierarchy, transforms, materials, material instances, cameras, lights, environment, and PostFX volume) as portable JSON:

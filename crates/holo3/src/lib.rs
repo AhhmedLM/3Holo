@@ -301,8 +301,9 @@ impl Engine {
 pub mod prelude {
     pub use crate::Engine;
     pub use holo3_assets::{
-        DecodedImage, box_mesh, build_sample_skinned_glb, cylinder_mesh, icosphere_mesh,
-        import_gltf_into_world, load_gltf_bytes, plane_mesh, torus_mesh, uv_sphere_mesh,
+        DecodedImage, GltfTemplate, box_mesh, build_sample_skinned_glb, cylinder_mesh,
+        icosphere_mesh, import_gltf_into_world, instantiate_gltf_template, load_gltf_bytes,
+        plane_mesh, register_gltf_template, torus_mesh, uv_sphere_mesh,
     };
     pub use holo3_core::{
         Aabb, BoundingSphere, Bvh, Candela, Ev100, FixedTimestep, Frustum, Handle, HoloError,
@@ -326,12 +327,14 @@ pub mod prelude {
     };
     pub use holo3_render::{
         CapabilityTier, DebugView, FrameStats, ParticleEmitterConfig, Renderer,
+        bin_lights_to_tile_grid,
     };
     pub use holo3_world::{
-        AlphaMode, AntiAliasing, Camera, EnvironmentSettings, ExposureMode, FogSettings, Layers,
-        Light, LightKind, Material, MaterialGraph, MaterialHandle, MaterialInstance,
-        MaterialInstanceHandle, MaterialRef, MeshAttachment, MeshData, MeshHandle, NodeHandle,
-        PbrSurface, PostProcessSettings, Projection, SceneDocument, ShaderNode, ShadingModel,
-        SkyMode, TextureAsset, TextureHandle, ToneMapping, Vertex, World,
+        AlphaMode, AntiAliasing, Camera, DynamicInstancedBatch, EnvironmentSettings, ExposureMode,
+        FogSettings, InstancedBatchHandle, Layers, Light, LightKind, Material, MaterialGraph,
+        MaterialHandle, MaterialInstance, MaterialInstanceHandle, MaterialRef, MeshAttachment,
+        MeshData, MeshHandle, NodeHandle, PbrSurface, PostProcessSettings, Projection,
+        SceneDocument, ShaderNode, ShadingModel, SkyMode, TextureAsset, TextureHandle, ToneMapping,
+        Vertex, World,
     };
 }

@@ -150,7 +150,23 @@ fn sample_fxaa(uv: vec2<f32>) -> vec3<f32> {
     return b;
 }
 
-// Pass 2: FXAA + Bloom composite + Exposure + Tone Mapping + Color Grading + sRGB.
+// Jorge Jimenez Interleaved Gradient Noise converted to a zero-mean Triangular PDF in [-1, 1]
+// to eliminate visible 8-bit color banding on smooth dark gradients and low-light floors.
+fn ign(pixel: vec2<f32>) -> f32 {
+    return fract(52.9829189 * fract(dot(pixel, vec2<f32>(0.06711056, 0.00583715))));
+}
+
+fn triangular_dither(pixel: vec2<f32>) -> vec3<f32> {
+    let r = ign(pixel);
+    let g = ign(pixel + vec2<f32>(17.0, 59.0));
+    let b = ign(pixel + vec2<f32>(43.0, 29.0));
+    let n = vec3<f32>(r, g, b) * 2.0 - vec3<f32>(1.0);
+    // Remap uniform [-1, 1] to triangular PDF in [-1, 1] for perceptually smooth blue-like dither.
+    let tri = sign(n) * (vec3<f32>(1.0) - sqrt(max(vec3<f32>(1.0) - abs(n), vec3<f32>(0.0))));
+    return tri * (0.75 / 255.0);
+}
+
+// Pass 2: FXAA + Bloom composite + Exposure + Tone Mapping + Color Grading + sRGB + Dither.
 @fragment
 fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {
     var hdr = sample_fxaa(in.uv);
@@ -184,5 +200,6 @@ fn fs_composite(in: FullscreenOut) -> @location(0) vec4<f32> {
     mapped = mix(gray, mapped, postfx.color_params.y);
     mapped = clamp((mapped - vec3<f32>(0.5)) * postfx.color_params.z + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0));
 
-    return vec4<f32>(linear_to_srgb(mapped), 1.0);
+    let srgb = clamp(linear_to_srgb(mapped) + triangular_dither(in.clip_pos.xy), vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(srgb, 1.0);
 }

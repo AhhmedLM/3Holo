@@ -4,16 +4,16 @@
 use std::collections::HashMap;
 
 use holo3_assets::DecodedImage;
-use holo3_core::{Aabb, HoloError, Mat4, Result, Vec3};
+use holo3_core::{Aabb, BoundingSphere, HoloError, Mat4, Result, Vec3, Vec4};
 use holo3_world::{
-    AntiAliasing, FogSettings, LightKind, MeshHandle, NodeHandle, ShadingModel, SkyMode,
-    TextureHandle, ToneMapping, World,
+    AntiAliasing, Camera, FogSettings, LightKind, MeshHandle, NodeHandle, Projection, ShadingModel,
+    SkyMode, TextureHandle, ToneMapping, World,
 };
 use wgpu::util::DeviceExt;
 
 use crate::gpu_types::{
-    CameraUniform, EnvironmentUniform, InstanceRaw, LightGpu, LightsUniform, MAX_GPU_LIGHTS,
-    PostFxUniform, ShadowUniform,
+    CameraUniform, EnvironmentUniform, InstanceRaw, LIGHT_TILE_X, LIGHT_TILE_Y, LightGpu,
+    LightTileGridUniform, LightsUniform, MAX_GPU_LIGHTS, PostFxUniform, ShadowUniform,
 };
 use crate::particles::{GpuParticleSystem, ParticleEmitterConfig};
 use crate::render_graph::{CapabilityTier, DebugView, FrameStats, RenderGraph, RenderPassKind};
@@ -29,6 +29,27 @@ struct GpuMesh {
 
 struct GpuTexture {
     bind_group: wgpu::BindGroup,
+}
+
+struct DrawItem {
+    sort_key: (u64, u64),
+    mesh: MeshHandle,
+    texture: Option<TextureHandle>,
+    instance: InstanceRaw,
+    cast_shadows: bool,
+}
+
+struct RenderBatch {
+    mesh: MeshHandle,
+    texture: Option<TextureHandle>,
+    start: u32,
+    end: u32,
+}
+
+struct ShadowBatch {
+    mesh: MeshHandle,
+    start: u32,
+    end: u32,
 }
 
 struct RenderTargets {
@@ -69,6 +90,7 @@ pub struct Renderer {
     camera_uniform: wgpu::Buffer,
     env_uniform: wgpu::Buffer,
     lights_uniform: wgpu::Buffer,
+    light_tile_grid_uniform: wgpu::Buffer,
     postfx_uniform: wgpu::Buffer,
     pbr_global_bg: wgpu::BindGroup,
     sky_global_bg: wgpu::BindGroup,
@@ -93,16 +115,26 @@ pub struct Renderer {
     texture_cache: HashMap<TextureHandle, GpuTexture>,
     instance_buffer: wgpu::Buffer,
     instance_capacity: usize,
+    shadow_instance_buffer: wgpu::Buffer,
+    shadow_instance_capacity: usize,
 
     // Optional GPU Compute particle emitter
     particles: Option<GpuParticleSystem>,
 
-    // Runtime state & telemetry
+    // Runtime state, telemetry, and reusable zero-alloc frame scratch buffers
     render_graph: RenderGraph,
     last_stats: FrameStats,
     debug_view: DebugView,
     elapsed_time: f32,
     visible_scratch: Vec<NodeHandle>,
+    draw_items_scratch: Vec<DrawItem>,
+    instances_scratch: Vec<InstanceRaw>,
+    batches_scratch: Vec<RenderBatch>,
+    shadow_instances_scratch: Vec<InstanceRaw>,
+    shadow_batches_scratch: Vec<ShadowBatch>,
+    lights_ubo_scratch: Box<LightsUniform>,
+    tile_grid_scratch: Box<LightTileGridUniform>,
+    local_lights_scratch: Vec<(f32, LightGpu)>,
 }
 
 impl Renderer {
@@ -221,11 +253,19 @@ impl Renderer {
             (None, wgpu::TextureFormat::Rgba8Unorm)
         };
 
-        // Pick HDR FP16 when supported for crisp Bloom & AgX/ACES; fall back to Rgba8Unorm on strict WebGL2.
-        let hdr_format = if tier == CapabilityTier::Tier0WebGl2 {
-            wgpu::TextureFormat::Rgba8Unorm
-        } else {
+        // Pick HDR FP16 whenever the adapter supports filterable Rgba16Float render attachments
+        // (including WebGL2 devices with EXT_color_buffer_half_float/float + linear filtering)
+        // to eliminate dark-surface 8-bit quantization banding; fall back safely to Rgba8Unorm.
+        let fp16_features = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba16Float);
+        let supports_fp16_hdr = fp16_features.allowed_usages.contains(
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        ) && fp16_features
+            .flags
+            .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE);
+        let hdr_format = if supports_fp16_hdr {
             wgpu::TextureFormat::Rgba16Float
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
         };
         let depth_format = wgpu::TextureFormat::Depth32Float;
 
@@ -296,11 +336,19 @@ impl Renderer {
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+        let lights_ubo_scratch = Box::new(LightsUniform::default());
         let lights_uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("3Holo Lights Uniform"),
-            contents: bytemuck::bytes_of(&LightsUniform::default()),
+            contents: bytemuck::bytes_of(lights_ubo_scratch.as_ref()),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+        let tile_grid_scratch = Box::new(LightTileGridUniform::default());
+        let light_tile_grid_uniform =
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("3Holo Light Tile Grid Uniform"),
+                contents: bytemuck::bytes_of(tile_grid_scratch.as_ref()),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
         let postfx_uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("3Holo PostFX Uniform"),
             contents: bytemuck::bytes_of(&PostFxUniform {
@@ -382,6 +430,7 @@ impl Renderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     count: None,
                 },
+                uniform_entry(5, wgpu::ShaderStages::FRAGMENT),
             ],
         });
         let pbr_global_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -407,6 +456,10 @@ impl Renderer {
                 wgpu::BindGroupEntry {
                     binding: 4,
                     resource: wgpu::BindingResource::Sampler(&shadow_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: light_tile_grid_uniform.as_entire_binding(),
                 },
             ],
         });
@@ -688,6 +741,13 @@ impl Renderer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let shadow_instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("3Holo Shadow Instancing Buffer"),
+            size: (initial_instance_cap * core::mem::size_of::<InstanceRaw>())
+                as wgpu::BufferAddress,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         Ok(Self {
             device,
@@ -708,6 +768,7 @@ impl Renderer {
             camera_uniform,
             env_uniform,
             lights_uniform,
+            light_tile_grid_uniform,
             postfx_uniform,
             pbr_global_bg,
             sky_global_bg,
@@ -724,6 +785,8 @@ impl Renderer {
             texture_cache: HashMap::new(),
             instance_buffer,
             instance_capacity: initial_instance_cap,
+            shadow_instance_buffer,
+            shadow_instance_capacity: initial_instance_cap,
             particles: None,
             render_graph: RenderGraph::default(),
             last_stats: FrameStats {
@@ -734,6 +797,14 @@ impl Renderer {
             debug_view: DebugView::Lit,
             elapsed_time: 0.0,
             visible_scratch: Vec::new(),
+            draw_items_scratch: Vec::new(),
+            instances_scratch: Vec::new(),
+            batches_scratch: Vec::new(),
+            shadow_instances_scratch: Vec::new(),
+            shadow_batches_scratch: Vec::new(),
+            lights_ubo_scratch,
+            tile_grid_scratch,
+            local_lights_scratch: Vec::new(),
         })
     }
 
@@ -989,19 +1060,196 @@ impl Renderer {
         camera.projection.set_aspect(aspect);
         let cam_world = world.world_matrix(cam_node)?;
         let cam_pos = cam_world.w_axis.truncate();
-        let view_proj = camera.view_projection(cam_world);
+        let view_mat = Camera::view_matrix(cam_world);
+        let proj_mat = camera.projection_matrix();
+        let view_proj = proj_mat * view_mat;
         let inv_view_proj = view_proj.inverse();
         let exposure_scale = camera.exposure.exposure_scale();
+        let frustum = holo3_core::Frustum::from_view_projection(view_proj);
 
-        // Frustum cull visible renderable nodes
+        // Gather dynamic lights first (directional prioritized, local lights frustum-culled
+        // and distance-prioritized up to MAX_GPU_LIGHTS = 255) so we know if shadows are active.
+        let mut shadow_light_dir: Option<Vec3> = None;
+        let mut shadow_bias = 0.0008_f32;
+        let mut sun_dir_for_sky = Vec3::new(0.4, 0.8, 0.4).normalize();
+
+        let lights_ubo = &mut *self.lights_ubo_scratch;
+        lights_ubo.count = [0, LIGHT_TILE_X as u32, LIGHT_TILE_Y as u32, 0];
+        let mut local_lights = core::mem::take(&mut self.local_lights_scratch);
+        local_lights.clear();
+
+        for (_l_node, l_mat, light) in world.visible_lights() {
+            let pos = l_mat.w_axis.truncate();
+            let dir = (-l_mat.z_axis.truncate()).normalize_or(Vec3::NEG_Y);
+            let color = light.effective_linear_color();
+
+            match light.kind {
+                LightKind::Directional { illuminance, .. } => {
+                    sun_dir_for_sky = (-dir).normalize_or(Vec3::Y);
+                    if light.shadows.enabled && shadow_light_dir.is_none() {
+                        shadow_light_dir = Some(dir);
+                        shadow_bias = light.shadows.depth_bias.max(0.0002);
+                    }
+                    let count = lights_ubo.count[0] as usize;
+                    if count < MAX_GPU_LIGHTS {
+                        lights_ubo.lights[count] = LightGpu {
+                            position_type: [pos.x, pos.y, pos.z, 0.0],
+                            direction_range: [dir.x, dir.y, dir.z, 1000.0],
+                            color_intensity: [
+                                color.x,
+                                color.y,
+                                color.z,
+                                illuminance.value() * exposure_scale,
+                            ],
+                            spot_params: [
+                                0.0,
+                                0.0,
+                                0.0,
+                                if light.shadows.enabled { 1.0 } else { 0.0 },
+                            ],
+                        };
+                        lights_ubo.count[0] += 1;
+                    }
+                }
+                LightKind::Point {
+                    intensity,
+                    radius,
+                    range,
+                } => {
+                    if !frustum.intersects_sphere(&BoundingSphere::new(pos, range)) {
+                        continue;
+                    }
+                    let dist_sq = pos.distance_squared(cam_pos);
+                    local_lights.push((
+                        dist_sq,
+                        LightGpu {
+                            position_type: [pos.x, pos.y, pos.z, 1.0],
+                            direction_range: [dir.x, dir.y, dir.z, range],
+                            color_intensity: [
+                                color.x,
+                                color.y,
+                                color.z,
+                                intensity.to_candela_isotropic().value() * exposure_scale,
+                            ],
+                            spot_params: [0.0, 0.0, radius, 0.0],
+                        },
+                    ));
+                }
+                LightKind::Spot {
+                    intensity,
+                    inner_cone_radians,
+                    outer_cone_radians,
+                    radius,
+                    range,
+                } => {
+                    if !frustum.intersects_sphere(&BoundingSphere::new(pos, range)) {
+                        continue;
+                    }
+                    let dist_sq = pos.distance_squared(cam_pos);
+                    local_lights.push((
+                        dist_sq,
+                        LightGpu {
+                            position_type: [pos.x, pos.y, pos.z, 2.0],
+                            direction_range: [dir.x, dir.y, dir.z, range],
+                            color_intensity: [
+                                color.x,
+                                color.y,
+                                color.z,
+                                intensity.to_candela_hemisphere().value() * exposure_scale,
+                            ],
+                            spot_params: [
+                                inner_cone_radians.cos(),
+                                outer_cone_radians.cos(),
+                                radius,
+                                0.0,
+                            ],
+                        },
+                    ));
+                }
+                LightKind::Area {
+                    intensity,
+                    width,
+                    height,
+                } => {
+                    let range = (width + height) * 8.0;
+                    if !frustum.intersects_sphere(&BoundingSphere::new(pos, range)) {
+                        continue;
+                    }
+                    let dist_sq = pos.distance_squared(cam_pos);
+                    local_lights.push((
+                        dist_sq,
+                        LightGpu {
+                            position_type: [pos.x, pos.y, pos.z, 3.0],
+                            direction_range: [dir.x, dir.y, dir.z, range],
+                            color_intensity: [
+                                color.x,
+                                color.y,
+                                color.z,
+                                intensity.to_candela_hemisphere().value() * exposure_scale,
+                            ],
+                            spot_params: [0.0, 0.0, 0.5 * (width + height), 0.0],
+                        },
+                    ));
+                }
+            }
+        }
+
+        let remaining_slots = MAX_GPU_LIGHTS.saturating_sub(lights_ubo.count[0] as usize);
+        if local_lights.len() > remaining_slots {
+            local_lights.select_nth_unstable_by(remaining_slots, |a, b| a.0.total_cmp(&b.0));
+            local_lights.truncate(remaining_slots);
+        }
+        for &(_dist_sq, gpu_light) in &local_lights {
+            let idx = lights_ubo.count[0] as usize;
+            if idx >= MAX_GPU_LIGHTS {
+                break;
+            }
+            lights_ubo.lights[idx] = gpu_light;
+            lights_ubo.count[0] += 1;
+        }
+        self.local_lights_scratch = local_lights;
+
+        let active_light_count = lights_ubo.count[0] as usize;
+        lights_ubo.count[3] = (active_light_count as u32).div_ceil(32);
+
+        // Upload only the active prefix of LightsUniform (16-byte header + active lights) for minimal bus traffic.
+        let light_upload_bytes = 16 + active_light_count * core::mem::size_of::<LightGpu>();
+        let lights_bytes = bytemuck::bytes_of(lights_ubo);
+        self.queue
+            .write_buffer(&self.lights_uniform, 0, &lights_bytes[..light_upload_bytes]);
+
+        // Bin active lights into the 16x16 screen-space Tiled Forward+ bitmask grid.
+        let near_plane = match camera.projection {
+            Projection::Perspective { near, .. } | Projection::Orthographic { near, .. } => {
+                near.max(1e-4)
+            }
+        };
+        bin_lights_to_tile_grid(
+            &lights_ubo.lights[..active_light_count],
+            view_mat,
+            proj_mat,
+            near_plane,
+            self.targets.width,
+            self.targets.height,
+            &mut self.tile_grid_scratch,
+        );
+        if active_light_count > 0 {
+            self.queue.write_buffer(
+                &self.light_tile_grid_uniform,
+                0,
+                bytemuck::bytes_of(self.tile_grid_scratch.as_ref()),
+            );
+        }
+
+        // Frustum cull visible renderable scene-graph nodes
         let mut visible = core::mem::take(&mut self.visible_scratch);
-        let frustum = camera.frustum(cam_world);
         world.cull_frustum(&frustum, camera.layers, &mut visible);
 
-        // Build automatic instancing batches sorted by (MeshHandle, TextureHandle)
-        let mut draw_items: Vec<(MeshHandle, Option<TextureHandle>, InstanceRaw, bool)> =
-            Vec::with_capacity(visible.len());
+        let mut draw_items = core::mem::take(&mut self.draw_items_scratch);
+        draw_items.clear();
         let mut scene_bounds = Aabb::EMPTY;
+        let mut prev_sort_key: Option<(u64, u64)> = None;
+        let mut is_sorted = true;
 
         for &node in &visible {
             let Ok(Some(att)) = world.mesh_attachment(node) else {
@@ -1024,6 +1272,19 @@ impl Renderer {
             if att.receive_shadows {
                 flags |= 2;
             }
+            let sort_key = (
+                att.mesh.to_u64(),
+                surface
+                    .base_color_map
+                    .map_or(0_u64, holo3_core::Handle::to_u64),
+            );
+            if let Some(prev) = prev_sort_key
+                && sort_key < prev
+            {
+                is_sorted = false;
+            }
+            prev_sort_key = Some(sort_key);
+
             let inst = InstanceRaw {
                 model: model.to_cols_array_2d(),
                 base_color: surface.base_color,
@@ -1040,62 +1301,150 @@ impl Renderer {
                     flags as f32,
                 ],
             };
-            draw_items.push((att.mesh, surface.base_color_map, inst, att.cast_shadows));
+            draw_items.push(DrawItem {
+                sort_key,
+                mesh: att.mesh,
+                texture: surface.base_color_map,
+                instance: inst,
+                cast_shadows: att.cast_shadows,
+            });
         }
         self.visible_scratch = visible;
 
-        // Sort so identical (Mesh, Texture) pairs merge into contiguous instanced batches!
-        draw_items.sort_by_key(|(mesh_h, tex_h, _, _)| {
-            (
-                mesh_h.to_u64(),
-                tex_h.map_or(0_u64, holo3_core::Handle::to_u64),
-            )
-        });
-
-        struct Batch {
-            mesh: MeshHandle,
-            texture: Option<TextureHandle>,
-            start: u32,
-            end: u32,
+        // Only sort when draw items are not already monotonically grouped by (Mesh, Texture).
+        if !is_sorted {
+            draw_items.sort_unstable_by_key(|item| item.sort_key);
         }
 
-        let mut instances: Vec<InstanceRaw> = Vec::with_capacity(draw_items.len());
-        let mut batches: Vec<Batch> = Vec::new();
-        let mut shadow_instances: Vec<InstanceRaw> = Vec::with_capacity(draw_items.len());
-        let mut shadow_batches: Vec<(MeshHandle, u32, u32)> = Vec::new();
+        let has_shadow_light = shadow_light_dir.is_some();
+        let mut instances = core::mem::take(&mut self.instances_scratch);
+        instances.clear();
+        let mut batches = core::mem::take(&mut self.batches_scratch);
+        batches.clear();
+        let mut shadow_instances = core::mem::take(&mut self.shadow_instances_scratch);
+        shadow_instances.clear();
+        let mut shadow_batches = core::mem::take(&mut self.shadow_batches_scratch);
+        shadow_batches.clear();
 
-        for (mesh_h, tex_h, inst, cast_shadows) in draw_items {
+        for item in draw_items.drain(..) {
             let idx = instances.len() as u32;
-            instances.push(inst);
+            instances.push(item.instance);
             if let Some(last) = batches.last_mut()
-                && last.mesh == mesh_h
-                && last.texture == tex_h
+                && last.mesh == item.mesh
+                && last.texture == item.texture
             {
                 last.end = idx + 1;
             } else {
-                batches.push(Batch {
-                    mesh: mesh_h,
-                    texture: tex_h,
+                batches.push(RenderBatch {
+                    mesh: item.mesh,
+                    texture: item.texture,
                     start: idx,
                     end: idx + 1,
                 });
             }
 
-            if cast_shadows {
+            if has_shadow_light && item.cast_shadows {
                 let s_idx = shadow_instances.len() as u32;
-                shadow_instances.push(inst);
+                shadow_instances.push(item.instance);
                 if let Some(last) = shadow_batches.last_mut()
-                    && last.0 == mesh_h
+                    && last.mesh == item.mesh
                 {
-                    last.2 = s_idx + 1;
+                    last.end = s_idx + 1;
                 } else {
-                    shadow_batches.push((mesh_h, s_idx, s_idx + 1));
+                    shadow_batches.push(ShadowBatch {
+                        mesh: item.mesh,
+                        start: s_idx,
+                        end: s_idx + 1,
+                    });
                 }
             }
         }
+        self.draw_items_scratch = draw_items;
 
-        // Upload combined instance buffer (resize dynamically if needed)
-        let needed_instances = instances.len().max(shadow_instances.len()).max(1);
+        // Append high-throughput DynamicInstancedBatches directly into GPU instance arrays
+        // (zero scene-graph traversal, zero sorting, zero BVH overhead!).
+        for (_bh, dyn_batch) in world.instanced_batches.iter() {
+            if !dyn_batch.visible
+                || dyn_batch.count() == 0
+                || !dyn_batch.layers.intersects(camera.layers)
+            {
+                continue;
+            }
+            let b_bounds = dyn_batch.bounds();
+            if b_bounds.is_valid() {
+                if !frustum.intersects_aabb(&b_bounds) {
+                    continue;
+                }
+                scene_bounds.expand_aabb(&b_bounds);
+            }
+            let Ok((master_mat, surface)) = world.resolve_material(dyn_batch.material) else {
+                continue;
+            };
+            let mut flags = 0_u32;
+            if master_mat.shading_model == ShadingModel::Unlit {
+                flags |= 1;
+            }
+            if dyn_batch.receive_shadows {
+                flags |= 2;
+            }
+            let pbr_params = [
+                surface.metallic,
+                surface.roughness,
+                surface.clearcoat,
+                surface.clearcoat_roughness,
+            ];
+            let emissive_flags = [
+                surface.emissive[0] * surface.emissive_strength,
+                surface.emissive[1] * surface.emissive_strength,
+                surface.emissive[2] * surface.emissive_strength,
+                flags as f32,
+            ];
+
+            let start = instances.len() as u32;
+            let matrices = dyn_batch.matrices();
+            instances.reserve(matrices.len());
+            if let Some(colors) = dyn_batch.colors() {
+                for (i, m) in matrices.iter().enumerate() {
+                    let base_color = colors.get(i).copied().unwrap_or(surface.base_color);
+                    instances.push(InstanceRaw {
+                        model: m.to_cols_array_2d(),
+                        base_color,
+                        pbr_params,
+                        emissive_flags,
+                    });
+                }
+            } else {
+                for m in matrices {
+                    instances.push(InstanceRaw {
+                        model: m.to_cols_array_2d(),
+                        base_color: surface.base_color,
+                        pbr_params,
+                        emissive_flags,
+                    });
+                }
+            }
+            let end = instances.len() as u32;
+            batches.push(RenderBatch {
+                mesh: dyn_batch.mesh,
+                texture: surface.base_color_map,
+                start,
+                end,
+            });
+
+            if has_shadow_light && dyn_batch.cast_shadows {
+                let s_start = shadow_instances.len() as u32;
+                shadow_instances.extend_from_slice(&instances[start as usize..end as usize]);
+                let s_end = shadow_instances.len() as u32;
+                shadow_batches.push(ShadowBatch {
+                    mesh: dyn_batch.mesh,
+                    start: s_start,
+                    end: s_end,
+                });
+            }
+        }
+
+        // Upload PBR instance buffer (resize geometrically if needed)
+        let needed_instances = instances.len().max(1);
         if needed_instances > self.instance_capacity {
             let new_cap = needed_instances.next_power_of_two();
             self.instance_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -1111,102 +1460,30 @@ impl Renderer {
                 .write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(&instances));
         }
 
-        // Gather dynamic lights & compute directional shadow matrix
-        let mut lights_ubo = LightsUniform::default();
-        let mut shadow_light_dir: Option<Vec3> = None;
-        let mut shadow_bias = 0.0008_f32;
-        let mut sun_dir_for_sky = Vec3::new(0.4, 0.8, 0.4).normalize();
-
-        for (_l_node, l_mat, light) in world.visible_lights() {
-            let count = lights_ubo.count[0] as usize;
-            if count >= MAX_GPU_LIGHTS {
-                break;
+        // Upload shadow caster instance buffer only when shadows are enabled and casters exist.
+        if has_shadow_light && !shadow_instances.is_empty() {
+            let needed_shadow = shadow_instances.len().max(1);
+            if needed_shadow > self.shadow_instance_capacity {
+                let new_cap = needed_shadow.next_power_of_two();
+                self.shadow_instance_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("3Holo Shadow Instancing Buffer"),
+                    size: (new_cap * core::mem::size_of::<InstanceRaw>()) as wgpu::BufferAddress,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.shadow_instance_capacity = new_cap;
             }
-            let pos = l_mat.w_axis.truncate();
-            let dir = (-l_mat.z_axis.truncate()).normalize_or(Vec3::NEG_Y);
-            let color = light.effective_linear_color();
-
-            let gpu_light = match light.kind {
-                LightKind::Directional { illuminance, .. } => {
-                    sun_dir_for_sky = (-dir).normalize_or(Vec3::Y);
-                    if light.shadows.enabled && shadow_light_dir.is_none() {
-                        shadow_light_dir = Some(dir);
-                        shadow_bias = light.shadows.depth_bias.max(0.0002);
-                    }
-                    LightGpu {
-                        position_type: [pos.x, pos.y, pos.z, 0.0],
-                        direction_range: [dir.x, dir.y, dir.z, 1000.0],
-                        color_intensity: [
-                            color.x,
-                            color.y,
-                            color.z,
-                            illuminance.value() * exposure_scale,
-                        ],
-                        spot_params: [0.0, 0.0, 0.0, if light.shadows.enabled { 1.0 } else { 0.0 }],
-                    }
-                }
-                LightKind::Point {
-                    intensity,
-                    radius,
-                    range,
-                } => LightGpu {
-                    position_type: [pos.x, pos.y, pos.z, 1.0],
-                    direction_range: [dir.x, dir.y, dir.z, range],
-                    color_intensity: [
-                        color.x,
-                        color.y,
-                        color.z,
-                        intensity.to_candela_isotropic().value() * exposure_scale,
-                    ],
-                    spot_params: [0.0, 0.0, radius, 0.0],
-                },
-                LightKind::Spot {
-                    intensity,
-                    inner_cone_radians,
-                    outer_cone_radians,
-                    radius,
-                    range,
-                } => LightGpu {
-                    position_type: [pos.x, pos.y, pos.z, 2.0],
-                    direction_range: [dir.x, dir.y, dir.z, range],
-                    color_intensity: [
-                        color.x,
-                        color.y,
-                        color.z,
-                        intensity.to_candela_hemisphere().value() * exposure_scale,
-                    ],
-                    spot_params: [
-                        inner_cone_radians.cos(),
-                        outer_cone_radians.cos(),
-                        radius,
-                        0.0,
-                    ],
-                },
-                LightKind::Area {
-                    intensity,
-                    width,
-                    height,
-                } => LightGpu {
-                    position_type: [pos.x, pos.y, pos.z, 3.0],
-                    direction_range: [dir.x, dir.y, dir.z, (width + height) * 8.0],
-                    color_intensity: [
-                        color.x,
-                        color.y,
-                        color.z,
-                        intensity.to_candela_hemisphere().value() * exposure_scale,
-                    ],
-                    spot_params: [0.0, 0.0, 0.5 * (width + height), 0.0],
-                },
-            };
-
-            lights_ubo.lights[count] = gpu_light;
-            lights_ubo.count[0] += 1;
+            self.queue.write_buffer(
+                &self.shadow_instance_buffer,
+                0,
+                bytemuck::cast_slice(&shadow_instances),
+            );
         }
-        self.queue
-            .write_buffer(&self.lights_uniform, 0, bytemuck::bytes_of(&lights_ubo));
 
         // Fit tight directional shadow orthographic frustum around visible scene bounds
-        let (shadow_enabled, light_view_proj) = if let Some(l_dir) = shadow_light_dir {
+        let (shadow_enabled, light_view_proj) = if let Some(l_dir) = shadow_light_dir
+            && !shadow_batches.is_empty()
+        {
             let center = if scene_bounds.is_valid() {
                 scene_bounds.center()
             } else {
@@ -1237,13 +1514,15 @@ impl Renderer {
             (false, Mat4::IDENTITY)
         };
 
-        self.queue.write_buffer(
-            &self.shadow_uniform,
-            0,
-            bytemuck::bytes_of(&ShadowUniform {
-                light_view_proj: light_view_proj.to_cols_array_2d(),
-            }),
-        );
+        if shadow_enabled {
+            self.queue.write_buffer(
+                &self.shadow_uniform,
+                0,
+                bytemuck::bytes_of(&ShadowUniform {
+                    light_view_proj: light_view_proj.to_cols_array_2d(),
+                }),
+            );
+        }
 
         let cam_ubo = CameraUniform {
             view_proj: view_proj.to_cols_array_2d(),
@@ -1328,8 +1607,8 @@ impl Renderer {
             }
         }
 
-        // Pass 1: Instanced Directional Shadow Map
-        if shadow_enabled && !batches.is_empty() {
+        // Pass 1: Instanced Directional Shadow Map (respects cast_shadows & merges by MeshHandle)
+        if shadow_enabled && !shadow_batches.is_empty() {
             let mut shadow_calls = 0_u32;
             {
                 let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1348,15 +1627,15 @@ impl Renderer {
                 });
                 spass.set_pipeline(&self.shadow_pipeline);
                 spass.set_bind_group(0, &self.shadow_bg, &[]);
-                spass.set_vertex_buffer(1, self.instance_buffer.slice(..));
-                for batch in &batches {
-                    if let Some(gpu_mesh) = self.mesh_cache.get(&batch.mesh) {
+                spass.set_vertex_buffer(1, self.shadow_instance_buffer.slice(..));
+                for sbatch in &shadow_batches {
+                    if let Some(gpu_mesh) = self.mesh_cache.get(&sbatch.mesh) {
                         spass.set_vertex_buffer(0, gpu_mesh.vertex_buffer.slice(..));
                         spass.set_index_buffer(
                             gpu_mesh.index_buffer.slice(..),
                             wgpu::IndexFormat::Uint32,
                         );
-                        spass.draw_indexed(0..gpu_mesh.index_count, 0, batch.start..batch.end);
+                        spass.draw_indexed(0..gpu_mesh.index_count, 0, sbatch.start..sbatch.end);
                         shadow_calls += 1;
                     }
                 }
@@ -1497,7 +1776,7 @@ impl Renderer {
                 .record_pass(RenderPassKind::Bloom, "Bloom", 1);
         }
 
-        // Pass 6: Final FXAA + Bloom Composite + AgX/ACES Tone Mapping + sRGB
+        // Pass 6: Final FXAA + Bloom Composite + AgX/ACES Tone Mapping + sRGB + Dithering
         {
             let mut comp_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("3Holo PostFX Composite Pass"),
@@ -1523,16 +1802,23 @@ impl Renderer {
 
         self.queue.submit(Some(encoder.finish()));
 
-        // Update Studio telemetry
+        // Update Studio telemetry and return scratch vectors for reuse next frame.
+        let instanced_batches = batches.len() as u32;
+        let visible_instances = instances.len() as u32;
+        self.instances_scratch = instances;
+        self.batches_scratch = batches;
+        self.shadow_instances_scratch = shadow_instances;
+        self.shadow_batches_scratch = shadow_batches;
+
         self.last_stats = FrameStats {
             tier: self.tier,
             adapter_name: self.adapter_name.clone(),
             draw_calls: total_draw_calls,
-            instanced_batches: batches.len() as u32,
-            visible_instances: instances.len() as u32,
+            instanced_batches,
+            visible_instances,
             triangles: total_triangles,
             particle_count,
-            active_lights: lights_ubo.count[0],
+            active_lights: active_light_count as u32,
             passes: self.render_graph.passes().to_vec(),
         };
 
@@ -1877,5 +2163,108 @@ fn build_env_uniform(env: &holo3_world::EnvironmentSettings, sun_dir: Vec3) -> E
         sun_dir_turbidity: [sun_v.x, sun_v.y, sun_v.z, turbidity],
         fog_color_density: [fog_col[0], fog_col[1], fog_col[2], fog_d_or_start],
         fog_params: [fog_end_or_falloff, fog_base_h, rayleigh, mie],
+    }
+}
+
+/// Projects active dynamic lights into a `16 x 16` screen-space Tiled Forward+ 256-bit mask grid.
+///
+/// - Directional lights mark all tiles.
+/// - Local lights (point/spot/area) strictly behind the camera (`view_z - range > 0`) are skipped.
+/// - Local lights overlapping the camera near plane (`view_z + range >= -near_plane`) conservatively
+///   mark all tiles to prevent near-clip popping.
+/// - All other local lights project their 8 view-space bounding-box corners into NDC and mark only
+///   the intersecting screen tiles.
+pub fn bin_lights_to_tile_grid(
+    lights: &[LightGpu],
+    view_mat: Mat4,
+    proj_mat: Mat4,
+    near_plane: f32,
+    width: u32,
+    height: u32,
+    out_grid: &mut LightTileGridUniform,
+) {
+    out_grid.reset(width, height);
+    let max_tx = (LIGHT_TILE_X - 1) as f32;
+    let max_ty = (LIGHT_TILE_Y - 1) as f32;
+    let grid_x_f = LIGHT_TILE_X as f32;
+    let grid_y_f = LIGHT_TILE_Y as f32;
+
+    for (light_idx, lgt) in lights.iter().enumerate().take(MAX_GPU_LIGHTS) {
+        let kind = (lgt.position_type[3] + 0.5) as i32;
+        if kind == 0 {
+            out_grid.set_light_all_tiles(light_idx);
+            continue;
+        }
+
+        let world_pos = Vec3::new(
+            lgt.position_type[0],
+            lgt.position_type[1],
+            lgt.position_type[2],
+        );
+        let range = lgt.direction_range[3].max(0.01);
+        let view_pos = view_mat.transform_point3(world_pos);
+
+        // Right-handed camera view space looks along -Z: entire sphere behind camera plane z = 0.
+        if view_pos.z - range > 0.0 {
+            continue;
+        }
+
+        // Sphere intersects or sits behind the near plane: conservatively cover all screen tiles.
+        if view_pos.z + range >= -near_plane {
+            out_grid.set_light_all_tiles(light_idx);
+            continue;
+        }
+
+        // Project the 8 corners of the view-space AABB enclosing the light sphere.
+        let min_v = view_pos - Vec3::splat(range);
+        let max_v = view_pos + Vec3::splat(range);
+        let xs = [min_v.x, max_v.x];
+        let ys = [min_v.y, max_v.y];
+        let zs = [min_v.z, max_v.z];
+
+        let mut min_ndc_x = f32::INFINITY;
+        let mut max_ndc_x = f32::NEG_INFINITY;
+        let mut min_ndc_y = f32::INFINITY;
+        let mut max_ndc_y = f32::NEG_INFINITY;
+
+        for &x in &xs {
+            for &y in &ys {
+                for &z in &zs {
+                    let clip = proj_mat * Vec4::new(x, y, z, 1.0);
+                    let inv_w = if clip.w.abs() > 1e-6 {
+                        1.0 / clip.w
+                    } else {
+                        1.0
+                    };
+                    let ndc_x = clip.x * inv_w;
+                    let ndc_y = clip.y * inv_w;
+                    min_ndc_x = min_ndc_x.min(ndc_x);
+                    max_ndc_x = max_ndc_x.max(ndc_x);
+                    min_ndc_y = min_ndc_y.min(ndc_y);
+                    max_ndc_y = max_ndc_y.max(ndc_y);
+                }
+            }
+        }
+
+        // Map NDC [-1, 1] (+Y up) -> framebuffer UV [0, 1] (+Y down, matching WGSL @builtin(position)).
+        let min_u = min_ndc_x * 0.5 + 0.5;
+        let max_u = max_ndc_x * 0.5 + 0.5;
+        let min_t_v = 0.5 - max_ndc_y * 0.5;
+        let max_t_v = 0.5 - min_ndc_y * 0.5;
+
+        if max_u < 0.0 || min_u > 1.0 || max_t_v < 0.0 || min_t_v > 1.0 {
+            continue;
+        }
+
+        let tx0 = (min_u * grid_x_f).floor().clamp(0.0, max_tx) as usize;
+        let tx1 = (max_u * grid_x_f + 1e-4).floor().clamp(0.0, max_tx) as usize;
+        let ty0 = (min_t_v * grid_y_f).floor().clamp(0.0, max_ty) as usize;
+        let ty1 = (max_t_v * grid_y_f + 1e-4).floor().clamp(0.0, max_ty) as usize;
+
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                out_grid.set_light_in_tile(tx, ty, light_idx);
+            }
+        }
     }
 }
